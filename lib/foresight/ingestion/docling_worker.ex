@@ -3,6 +3,8 @@ defmodule Foresight.Ingestion.DoclingWorker do
 
   use GenServer
 
+  @ocr_model_dir_env "FORESIGHT_DOCLING_OCR_MODEL_DIR"
+
   def start_link(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     GenServer.start_link(__MODULE__, opts, name: name)
@@ -35,7 +37,7 @@ defmodule Foresight.Ingestion.DoclingWorker do
 
     case :python.start(start_opts) do
       {:ok, python} ->
-        {:ok, %{python: python}}
+        {:ok, %{python: python, ocr_model_dir: resolve_ocr_model_dir(opts)}}
 
       {:error, reason} ->
         {:stop, {:python_start_failed, reason}}
@@ -47,7 +49,7 @@ defmodule Foresight.Ingestion.DoclingWorker do
     try do
       reply =
         state.python
-        |> :python.call(:docling_wrapper, :parse_with_metadata, [to_charlist(path)])
+        |> :python.call(:docling_wrapper, :parse_with_metadata, wrapper_args(path, state))
         |> normalize_python_response()
 
       {:reply, reply, state}
@@ -60,6 +62,41 @@ defmodule Foresight.Ingestion.DoclingWorker do
          state}
     end
   end
+
+  @doc false
+  # The OCR model directory, if any: the `:ocr_model_dir` start option (the
+  # supervisor passes `config :foresight, :file_ingestion, :ocr_model_dir`),
+  # else the FORESIGHT_DOCLING_OCR_MODEL_DIR environment variable. A charlist is
+  # accepted, surrounding whitespace is trimmed, and blank means unset. When
+  # set, the wrapper points RapidOCR's model root at it, so OCR models are read
+  # from (and on first use downloaded into) that directory instead of
+  # RapidOCR's own package directory, which may be read-only.
+  @spec resolve_ocr_model_dir(keyword()) :: String.t() | nil
+  def resolve_ocr_model_dir(opts) do
+    [Keyword.get(opts, :ocr_model_dir), System.get_env(@ocr_model_dir_env)]
+    |> Enum.map(&normalize_dir/1)
+    |> Enum.find(&(&1 != nil))
+  end
+
+  defp normalize_dir(value) when is_list(value), do: normalize_dir(List.to_string(value))
+
+  defp normalize_dir(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_dir(_value), do: nil
+
+  @doc false
+  # The wrapper call's arguments. With no OCR model directory the call is
+  # exactly the pre-0.3.2 one-argument call, so Docling's own defaults apply.
+  @spec wrapper_args(String.t(), map()) :: [charlist()]
+  def wrapper_args(path, %{ocr_model_dir: dir}) when is_binary(dir),
+    do: [to_charlist(path), to_charlist(dir)]
+
+  def wrapper_args(path, _state), do: [to_charlist(path)]
 
   @impl true
   def handle_info({:EXIT, port, reason}, %{python: port} = state) do

@@ -3,6 +3,27 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-11-08
+
+### Added
+
+- File ingestion takes an optional OCR model directory: `config :foresight,
+  :file_ingestion, ocr_model_dir: "/path"`, the Docling worker's `:ocr_model_dir`
+  start option, or the `FORESIGHT_DOCLING_OCR_MODEL_DIR` environment variable (the
+  option wins over the variable; blank means unset). When set, OCR for PDFs and
+  images uses RapidOCR with its model root at that directory, so OCR models are
+  read from it and, on first use, downloaded into it; the directory must be
+  writable by the worker. RapidOCR runs on onnxruntime when it imports, otherwise
+  on torch. Setting the directory always selects RapidOCR, even on hosts where
+  Docling's automatic selection would pick another installed OCR engine.
+
+  This fixes PDF conversion where the Python environment is read-only, for
+  example under a systemd unit with `ProtectSystem=strict`. There, Docling's
+  default pipeline makes RapidOCR fetch its models into its own package directory,
+  and every PDF failed with `[Errno 30] Read-only file system:
+  …/rapidocr/models/PP-OCRv6_det_small.pth`. When no directory is set, the worker
+  calls Docling exactly as before.
+
 ## [0.3.1] — 2026-11-05
 
 ### Fixed

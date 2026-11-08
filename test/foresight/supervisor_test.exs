@@ -125,6 +125,33 @@ defmodule Foresight.SupervisorTest do
     assert Process.whereis(enabled_name)
   end
 
+  test "passes the configured OCR model directory to the file ingestion worker" do
+    python_executable = write_probe_script!("exit 0\n")
+
+    on_exit(fn -> File.rm(python_executable) end)
+
+    worker_name = Module.concat(__MODULE__, OcrDirWorker)
+
+    {:ok, supervisor} =
+      Foresight.Supervisor.start_link(
+        name: Module.concat(__MODULE__, OcrDirSupervisor),
+        runtime_names: %{file_ingestion: worker_name},
+        repo: [enabled: false],
+        oban: [enabled: false],
+        http: [enabled: false],
+        ml: [enabled: false],
+        file_ingestion: [
+          enabled: true,
+          worker: FakeWorker,
+          python_executable: python_executable,
+          ocr_model_dir: "/var/cache/rapidocr"
+        ]
+      )
+
+    assert Agent.get(worker_name, & &1)[:ocr_model_dir] == "/var/cache/rapidocr"
+    Supervisor.stop(supervisor)
+  end
+
   test "starts the python ML worker when the sentence-transformers backend is active" do
     worker_name = Module.concat(__MODULE__, PythonMLWorker)
 

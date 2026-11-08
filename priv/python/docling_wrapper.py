@@ -111,13 +111,56 @@ def _structural_chunks(document):
     return chunks
 
 
-def parse_with_metadata(file_path_input):
+def _rapidocr_backend():
+    # RapidOCR on onnxruntime when it imports cleanly, otherwise on torch, which
+    # Docling ships with. Any import failure (a missing or broken onnxruntime)
+    # falls back to torch.
+    try:
+        import onnxruntime  # noqa: F401
+
+        return "onnxruntime"
+    except Exception:
+        return "torch"
+
+
+def build_converter(ocr_model_dir=None):
+    """A Docling converter. With no OCR model directory, Docling's defaults apply.
+
+    With one, OCR for PDFs and images (both run Docling's PDF pipeline) uses
+    RapidOCR with its model root at that directory, so the OCR models are read from
+    (and on first use downloaded into) it rather than into RapidOCR's own package
+    directory, which is read-only in sandboxed deployments.
+    """
+    if not ocr_model_dir:
+        return DocumentConverter()
+
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+    from docling.document_converter import ImageFormatOption, PdfFormatOption
+
+    pipeline_options = PdfPipelineOptions()
+    pipeline_options.ocr_options = RapidOcrOptions(
+        backend=_rapidocr_backend(),
+        rapidocr_params={"Global.model_root_dir": ocr_model_dir},
+    )
+    return DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+            InputFormat.IMAGE: ImageFormatOption(pipeline_options=pipeline_options),
+        }
+    )
+
+
+def parse_with_metadata(file_path_input, ocr_model_dir_input=None):
     if DocumentConverter is None:
         return ("error", "Docling is not installed")
 
     try:
         file_path = _convert_path(file_path_input)
-        converter = DocumentConverter()
+        ocr_model_dir = (
+            _convert_path(ocr_model_dir_input) if ocr_model_dir_input is not None else None
+        )
+        converter = build_converter(ocr_model_dir)
         result = converter.convert(file_path)
         document = result.document
         markdown = document.export_to_markdown()

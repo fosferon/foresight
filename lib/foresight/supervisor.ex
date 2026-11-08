@@ -242,7 +242,7 @@ defmodule Foresight.Supervisor do
 
     start_opts =
       file_config
-      |> Map.take([:python_executable, :python_path])
+      |> Map.take([:python_executable, :python_path, :ocr_model_dir])
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
       |> Keyword.new()
       |> Keyword.put(:name, name)

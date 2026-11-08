@@ -135,7 +135,8 @@ defmodule Foresight.Config do
         converter_opts: [],
         worker: Foresight.Ingestion.DoclingWorker,
         python_executable: nil,
-        python_path: nil
+        python_path: nil,
+        ocr_model_dir: nil
       },
       http: %{enabled: false, tenant_resolver: nil, tenant_resolver_opts: []},
       health: %{checker: Foresight.Health},
