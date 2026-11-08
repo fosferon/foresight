@@ -186,7 +186,7 @@ health: {"status":"healthy","tenancy_posture":{"failures":[],...}}
 
 ## Code change this required
 
-`Foresight.Tenancy.PostureMonitor` compared the post-`RESET ROLE` role against the literal
+The tenancy posture monitor compared the post-`RESET ROLE` role against the literal
 string `"postgres"`. It now compares against `session_user`. The hardcoded literal meant the
 monitor could only ever report healthy when the app logged in as `postgres` — that is, it
 structurally forbade the very posture this runbook establishes, reporting

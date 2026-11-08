@@ -9,8 +9,8 @@ defmodule Foresight.Prompts.Reflect.Tools do
   drill a memory up to its chunk/document, and `done` to answer.
 
   Definitions are pure data; execution is resolved at loop time by the reflect
-  tool resolver (tenant-scoped) — see the agentic reflect loop in
-  `Foresight.Storage.Ecto`.
+  tool resolver (tenant-scoped) — see the agentic reflect loop in the Ecto
+  storage backend.
   """
 
   @default_recall_max_tokens 2048
