@@ -364,7 +364,7 @@ else
     @behaviour Foresight.LLM
 
     @message "Foresight.LLMs.LlmCore requires the optional :llm_core dependency. " <>
-               "Add {:llm_core, \">= 0.5.0\"} to your deps, or configure a different " <>
+               "Add {:llm_core, \"~> 0.9.0\"} to your deps, or configure a different " <>
                "engine[:llm] module."
 
     @impl true
