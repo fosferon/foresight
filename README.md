@@ -19,7 +19,7 @@ measured, what is assumed, and which surface you should actually use.
 
 ```elixir
 def deps do
-  [{:foresight, "~> 0.3", hex: :foresight_memory}]
+  [{:foresight, "~> 0.4.0", hex: :foresight_memory}]
 end
 ```
 

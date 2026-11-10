@@ -1,7 +1,7 @@
 defmodule Foresight.MixProject do
   use Mix.Project
 
-  @version "0.3.2"
+  @version "0.4.0"
   @source_url "https://github.com/fosferon/foresight"
 
   def project do
@@ -45,7 +45,7 @@ defmodule Foresight.MixProject do
   # changes: modules, the app name, and `alias Foresight` are all untouched.
   #
   # Consumers therefore write:
-  #     {:foresight, "~> 0.1", hex: :foresight_memory}
+  #     {:foresight, "~> 0.4.0", hex: :foresight_memory}
   # The `hex:` option is how Mix resolves a dependency whose package name differs from
   # its application name.
   defp package do
