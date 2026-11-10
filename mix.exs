@@ -171,7 +171,7 @@ defmodule Foresight.MixProject do
       # Genuinely optional: it is a heavy tree (alf, comm_bus, yaml_elixir, file_system,
       # toml, ...) and starts a Hindsight discovery monitor at boot, so a consumer that
       # brings its own LLM should not have to carry it.
-      {:llm_core, "~> 0.5.0", optional: true},
+      {:llm_core, "~> 0.9.0", optional: true},
       # NOT optional, deliberately. Foresight pattern-matches %LlmToolkit.Tool.Call{}
       # in the reflect tool dispatch and builds %LlmToolkit.Tool{} structs in the prompt
       # module — both compile-time references, so declaring it optional made `mix compile`
