@@ -1,0 +1,274 @@
+defmodule Foresight.Storage.RetainConnectionScopeTest do
+  @moduledoc """
+  Retain must not hold the tenant's database connection while conversion, entity
+  extraction or embedding runs. In Mode C a tenant scope is a checked-out
+  connection, and the pool's checkout timeout counts everything run inside it: a
+  slow converter or embedder used to turn a retain into a dropped connection.
+  These tests observe the connection state from inside the slow work itself.
+  """
+  use ExUnit.Case, async: false
+
+  alias Ecto.Adapters.SQL
+  alias Ecto.Migrator
+  alias Foresight.Context
+  alias Foresight.Schemas.Bank
+  alias Foresight.Schemas.Document
+  alias Foresight.TestSupport.PostgresHarness
+
+  @moduletag :tier2
+  @moduletag timeout: 120_000
+
+  @role "retain_scope_writer"
+  @repo_timeout_ms 1_000
+
+  defmodule ProbeEmbedder do
+    @moduledoc false
+    @behaviour Foresight.Embedder
+
+    @slow_ms 2_500
+
+    @impl true
+    def dimension(opts), do: Foresight.TestSupport.FakeEmbedder.dimension(opts)
+
+    @impl true
+    def embed(text, opts) do
+      send(self(), {:embedder_checked_out, text, Foresight.Repo.checked_out?()})
+
+      if slow_text?(text), do: Process.sleep(@slow_ms)
+
+      Foresight.TestSupport.FakeEmbedder.embed(text, opts)
+    end
+
+    defp slow_text?(text) do
+      case Process.get(:probe_slow_prefix) do
+        nil -> false
+        prefix -> is_binary(text) and String.starts_with?(text, prefix)
+      end
+    end
+  end
+
+  defmodule SlowProbeConverter do
+    @moduledoc false
+    @behaviour Foresight.DocumentConverter
+
+    @impl true
+    def convert(file, _opts) do
+      send(self(), {:converter_checked_out, Foresight.Repo.checked_out?()})
+
+      if ms = Process.get(:probe_converter_sleep_ms), do: Process.sleep(ms)
+
+      {:ok,
+       %{
+         text: "Converted body for #{file["filename"] || "upload"}",
+         title: "Converted #{file["filename"] || "upload"}",
+         metadata: %{"source" => "probe"},
+         content_type: "application/pdf"
+       }}
+    end
+  end
+
+  setup_all do
+    harness = PostgresHarness.start!()
+    repo_config = Application.get_env(:foresight, Foresight.Repo, [])
+
+    Application.put_env(
+      :foresight,
+      Foresight.Repo,
+      Keyword.merge(repo_config,
+        url: harness.url,
+        pool_size: 5,
+        timeout: @repo_timeout_ms,
+        after_connect: {Foresight.Tenancy, :reset_connection, []}
+      )
+    )
+
+    start_supervised!(Foresight.Repo)
+    start_supervised!(Foresight.TestSupport.FakeAsyncQueue)
+
+    migrations_path = Path.expand("../../../priv/repo/migrations", __DIR__)
+
+    {:ok, _migrated, _apps} =
+      Migrator.with_repo(Foresight.Repo, fn repo ->
+        Migrator.run(repo, migrations_path, :up, all: true)
+      end)
+
+    SQL.query!(Foresight.Repo, ~s|DROP ROLE IF EXISTS "#{@role}"|, [])
+    SQL.query!(Foresight.Repo, ~s|CREATE ROLE "#{@role}" NOINHERIT|, [])
+    SQL.query!(Foresight.Repo, ~s|GRANT "#{@role}" TO CURRENT_USER|, [])
+    SQL.query!(Foresight.Repo, ~s|GRANT USAGE ON SCHEMA public TO "#{@role}"|, [])
+
+    SQL.query!(
+      Foresight.Repo,
+      ~s|GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "#{@role}"|,
+      []
+    )
+
+    SQL.query!(
+      Foresight.Repo,
+      ~s|GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "#{@role}"|,
+      []
+    )
+
+    on_exit(fn ->
+      Application.put_env(:foresight, Foresight.Repo, repo_config)
+      PostgresHarness.stop!(harness)
+    end)
+
+    :ok
+  end
+
+  setup do
+    original_backend = Application.get_env(:foresight, :backend)
+    original_engine = Application.get_env(:foresight, :engine)
+    original_ingestion = Application.get_env(:foresight, :file_ingestion)
+    original_semantic = Application.get_env(:foresight, :entity_semantic_recall)
+
+    Application.put_env(:foresight, :backend, Foresight.Backend.Store)
+
+    Application.put_env(:foresight, :engine,
+      storage: Foresight.Storage.Ecto,
+      repo: Foresight.Repo,
+      embedder: ProbeEmbedder,
+      reranker: Foresight.Rerankers.Passthrough,
+      llm: Foresight.TestSupport.FakeLLM,
+      queue: Foresight.TestSupport.FakeAsyncQueue,
+      oban_name: Foresight.Oban,
+      reranker_serving_name: Foresight.ML.RerankerServing
+    )
+
+    Application.put_env(:foresight, :file_ingestion,
+      enabled: true,
+      converter: SlowProbeConverter,
+      converter_opts: []
+    )
+
+    Application.delete_env(:foresight, :entity_semantic_recall)
+    Process.delete(:probe_slow_prefix)
+    Process.delete(:probe_converter_sleep_ms)
+
+    on_exit(fn ->
+      restore(:backend, original_backend)
+      restore(:engine, original_engine)
+      restore(:file_ingestion, original_ingestion)
+      restore(:entity_semantic_recall, original_semantic)
+      Process.delete(:probe_slow_prefix)
+      Process.delete(:probe_converter_sleep_ms)
+    end)
+
+    :ok
+  end
+
+  test "retain with an embedder slower than the checkout timeout still succeeds" do
+    Process.put(:probe_slow_prefix, "I renewed")
+
+    ctx = mode_c_ctx("retain-slow-embed")
+
+    assert {:ok, result} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{"content" => "I renewed my passport in Lisbon", "context" => "chat"}
+               ]
+             })
+
+    assert result["success"] == true
+    assert result["items_count"] == 1
+    assert Map.has_key?(result, "usage")
+
+    assert_received {:embedder_checked_out, "I renewed my passport in Lisbon", false}
+  end
+
+  test "retain_files with a converter slower than the checkout timeout still succeeds" do
+    Process.put(:probe_converter_sleep_ms, 2_500)
+
+    ctx = mode_c_ctx("retain-slow-converter")
+
+    assert {:ok, result} =
+             Foresight.retain_files(ctx, %{
+               "files" => [%{"filename" => "slow.pdf", "document_id" => "slow-doc"}],
+               "request" => %{"async" => false}
+             })
+
+    assert result["operation_ids"] == []
+
+    assert_received {:converter_checked_out, false}
+    assert_received {:embedder_checked_out, "Converted body for slow.pdf", false}
+  end
+
+  test "entity-name embedding runs with no connection checked out" do
+    Application.put_env(:foresight, :entity_semantic_recall, true)
+
+    ctx = mode_c_ctx("retain-entity-embed")
+
+    assert {:ok, result} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "The harbour ferry leaves at dawn",
+                   "context" => "chat",
+                   "entities" => [%{"name" => "Lisbon", "type" => "LOCATION"}]
+                 }
+               ]
+             })
+
+    assert result["success"] == true
+
+    assert_received {:embedder_checked_out, "The harbour ferry leaves at dawn", false}
+    assert_received {:embedder_checked_out, "Lisbon", false}
+  end
+
+  test "mental-model refresh embeds with no connection checked out" do
+    ctx = mode_c_ctx("refresh-scope")
+
+    opts = [
+      repo: Foresight.Repo,
+      embedder: ProbeEmbedder,
+      llm: Foresight.TestSupport.FakeLLM,
+      reranker: Foresight.Rerankers.Passthrough,
+      queue: Foresight.TestSupport.FakeAsyncQueue
+    ]
+
+    document =
+      Foresight.Tenancy.with_tenant_role(ctx, fn ->
+        Foresight.Repo.insert!(%Bank{id: ctx.bank, name: ctx.bank, mission: ""})
+
+        %Document{}
+        |> Document.changeset(%{
+          bank_id: ctx.bank,
+          external_id: "mm-1",
+          title: "Scope model",
+          original_text: "old content",
+          tags: [],
+          metadata: %{
+            "document_type" => "mental_model",
+            "source_query" => "summarize the scope",
+            "reflect_response" => %{}
+          }
+        })
+        |> Foresight.Repo.insert!()
+      end)
+
+    assert {:ok, %{"content_updated" => true}} =
+             Foresight.Storage.Ecto.refresh_mental_model_operation(
+               ctx,
+               %{"bank_id" => ctx.bank, "mental_model_id" => document.external_id},
+               opts
+             )
+
+    assert_received {:embedder_checked_out, _text, false}
+    refute_received {:embedder_checked_out, _text, true}
+  end
+
+  defp mode_c_ctx(bank) do
+    %Context{
+      tenant_id: "scope-tenant",
+      mode: :mode_c,
+      role_name: @role,
+      bank: bank
+    }
+  end
+
+  defp restore(key, nil), do: Application.delete_env(:foresight, key)
+  defp restore(key, value), do: Application.put_env(:foresight, key, value)
+end
