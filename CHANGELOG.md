@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-11-10
+
+### Changed
+
+- The optional `llm_core` dependency is now required as `~> 0.9.0` (was
+  `~> 0.5.0`). This is a minor release because a host that uses llm_core must
+  move across its breaking 0.7 and 0.8 lines. Foresight's own API is unchanged.
+- Foresight's default LLM provider is still `LlmCore.LLM.Native`. Since llm_core
+  0.8, Native has no built-in provider cascade: it uses the `[native]` cascade
+  in the host's llm_core configuration, or else the single provider named by
+  `[routing] default`, and fails with an `LlmCore.LLM.Error` when neither is
+  usable. A host that relied on the old hard-coded cascade (appliance, then
+  zai, then anthropic) must now configure one, or set `config :foresight,
+  :engine, provider:` explicitly.
+- Every llm_core function Foresight calls (`LlmCore.LLM.Provider.dispatch/3`,
+  `LlmCore.Structured.process/2`, `LlmCore.Agent.Loop.run/3`, and the
+  providers' `capabilities/0` and `provider_type/0`) has the same arity and
+  return shape in 0.9.4.
+- Lock: llm_core 0.9.4, llm_toolkit 0.1.1, req 0.7.5, finch 0.24.0, mint
+  1.11.0; third-party packages updated, including decimal 3.2.0, ecto 3.14.3,
+  ecto_sql 3.14.0, oban 2.24.2 and bandit 1.14.1. `mix hex.audit` is clean.
+
 ## [0.3.2] — 2026-11-08
 
 ### Added

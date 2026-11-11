@@ -221,7 +221,7 @@ Things a consumer could reasonably expect that are absent or deferred:
 
 | gap | status |
 | --- | --- |
-| Forced hierarchical retrieval in reflect | **Blocked upstream.** `tool_choice` is absent from `llm_core` 0.5.0 entirely, so forced-tool retrieval is not currently expressible. Needs an upstream change + republish. |
+| Forced hierarchical retrieval in reflect | **Blocked upstream.** `tool_choice` is absent from `llm_core` entirely (still so in 0.9.4), so forced-tool retrieval is not currently expressible. Needs an upstream change + republish. |
 | Recall-pool tuning (`ef_search`, rerank window) | Scoped, unshipped. Deferred until a sensitivity-adequate eval exists. |
 | Reflect-loop restructuring | Scoped, unshipped, and **risk-flagged** — a previous attempt regressed. |
 | Human-graded gold labels | Not present by decision. See label provenance above. |

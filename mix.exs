@@ -1,7 +1,7 @@
 defmodule Foresight.MixProject do
   use Mix.Project
 
-  @version "0.3.2"
+  @version "0.4.0"
   @source_url "https://github.com/fosferon/foresight"
 
   def project do
@@ -45,7 +45,7 @@ defmodule Foresight.MixProject do
   # changes: modules, the app name, and `alias Foresight` are all untouched.
   #
   # Consumers therefore write:
-  #     {:foresight, "~> 0.1", hex: :foresight_memory}
+  #     {:foresight, "~> 0.4.0", hex: :foresight_memory}
   # The `hex:` option is how Mix resolves a dependency whose package name differs from
   # its application name.
   defp package do
@@ -171,7 +171,7 @@ defmodule Foresight.MixProject do
       # Genuinely optional: it is a heavy tree (alf, comm_bus, yaml_elixir, file_system,
       # toml, ...) and starts a Hindsight discovery monitor at boot, so a consumer that
       # brings its own LLM should not have to carry it.
-      {:llm_core, "~> 0.5.0", optional: true},
+      {:llm_core, "~> 0.9.0", optional: true},
       # NOT optional, deliberately. Foresight pattern-matches %LlmToolkit.Tool.Call{}
       # in the reflect tool dispatch and builds %LlmToolkit.Tool{} structs in the prompt
       # module — both compile-time references, so declaring it optional made `mix compile`
