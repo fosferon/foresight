@@ -3,6 +3,23 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] — 2026-11-11
+
+### Fixed
+
+- Retain no longer holds the tenant's database connection while conversion,
+  fact extraction, entity extraction or embedding runs. These steps now happen
+  before the tenant-scoped write section, so a slow converter or embedder cannot
+  exhaust the pool or exceed the connection's checkout timeout in Mode C.
+- Entity-name embeddings are computed alongside the other pre-write work, so the
+  entity-materialisation step inside the retain transaction performs database
+  writes only.
+- File retain uses the same connection-free conversion and embedding phases as
+  a direct retain, and links are built after commit in their own short scope.
+- Consolidation, mental-model refresh and embedding backfill were reshaped the
+  same way: LLM and embedding calls run between short tenant-scoped reads and
+  writes rather than inside one long-lived tenant scope.
+
 ## [0.4.0] — 2026-11-10
 
 ### Changed
