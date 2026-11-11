@@ -225,50 +225,47 @@ defmodule Foresight.Storage.Consolidation do
   defp apply_chunk(base, scope_key, chunk, plan) do
     chunk_ids = Enum.map(chunk, & &1.id)
 
-    base.repo.transaction(
-      fn ->
-        # Serialise with every other writer of this scope, then confirm the plan is
-        # still valid. Phase A ran outside the transaction, so a concurrent run may
-        # have consolidated some of these facts or changed the pooled observations
-        # the merge was built against; applying the plan anyway would duplicate
-        # observations or overwrite the other run's update. Skip it and let the next
-        # round re-plan from committed state.
-        lock_scope(base).(base.repo, base.bank_id, scope_key, base.repo_opts)
+    run_transaction(base, fn ->
+      # Serialise with every other writer of this scope, then confirm the plan is
+      # still valid. Phase A ran outside the transaction, so a concurrent run may
+      # have consolidated some of these facts or changed the pooled observations
+      # the merge was built against; applying the plan anyway would duplicate
+      # observations or overwrite the other run's update. Skip it and let the next
+      # round re-plan from committed state.
+      lock_scope(base).(base.repo, base.bank_id, scope_key, base.repo_opts)
 
-        pending =
-          pending_unit_ids(base).(base.repo, chunk_ids, base.repo_opts)
-          |> Enum.map(&pending_id/1)
-          |> MapSet.new()
+      pending =
+        pending_unit_ids(base).(base.repo, chunk_ids, base.repo_opts)
+        |> Enum.map(&pending_id/1)
+        |> MapSet.new()
 
-        pooled =
-          base.callbacks.pool_observations.(base.repo, base.bank_id, scope_key, base.repo_opts)
+      pooled =
+        base.callbacks.pool_observations.(base.repo, base.bank_id, scope_key, base.repo_opts)
 
-        if Enum.any?(chunk_ids, &(not MapSet.member?(pending, &1))) do
-          base.repo.rollback({:stale_chunk, :facts_already_consolidated})
-        end
+      if Enum.any?(chunk_ids, &(not MapSet.member?(pending, &1))) do
+        base.repo.rollback({:stale_chunk, :facts_already_consolidated})
+      end
 
-        if ConsolidationPersistence.observation_fingerprint(pooled) != plan.existing do
-          base.repo.rollback({:stale_chunk, :observations_changed})
-        end
+      if ConsolidationPersistence.observation_fingerprint(pooled) != plan.existing do
+        base.repo.rollback({:stale_chunk, :observations_changed})
+      end
 
-        written = base.callbacks.apply_prepared.(base.repo, base.bank, plan, base.repo_opts)
+      written = base.callbacks.apply_prepared.(base.repo, base.bank, plan, base.repo_opts)
 
-        scope_observations =
-          base.callbacks.pool_observations.(base.repo, base.bank_id, scope_key, base.repo_opts)
+      scope_observations =
+        base.callbacks.pool_observations.(base.repo, base.bank_id, scope_key, base.repo_opts)
 
-        base.callbacks.refresh_mental_model.(
-          base.repo,
-          base.bank,
-          scope_key,
-          scope_observations,
-          chunk,
-          base.repo_opts
-        )
+      base.callbacks.refresh_mental_model.(
+        base.repo,
+        base.bank,
+        scope_key,
+        scope_observations,
+        chunk,
+        base.repo_opts
+      )
 
-        written
-      end,
-      base.repo_opts
-    )
+      written
+    end)
     |> case do
       {:ok, written} ->
         %{written: length(written), stamped: length(chunk), failed: 0, stale: 0, success: true}
@@ -290,6 +287,17 @@ defmodule Foresight.Storage.Consolidation do
         )
 
         %{written: 0, stamped: 0, failed: 0, stale: 0, success: false}
+    end
+  end
+
+  # The transaction itself may need the caller's tenant scope: in Mode C the
+  # role/prefix tether is connection state, so a write transaction opened outside
+  # the scope would run against the wrong role. Storages that scope individual
+  # transactions supply `:transaction`; others keep the plain repo transaction.
+  defp run_transaction(base, fun) do
+    case Map.get(base.callbacks, :transaction) do
+      nil -> base.repo.transaction(fun, base.repo_opts)
+      transaction -> transaction.(base.repo, base.repo_opts, fun)
     end
   end
 

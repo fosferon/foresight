@@ -57,27 +57,81 @@ defmodule Foresight.Reflect.MentalModels do
   @doc "Embed (or re-embed) every model whose stored embedding is missing or outdated."
   @spec ensure_embeddings(module(), String.t(), [struct()], map(), module(), keyword()) :: :ok
   def ensure_embeddings(repo, bank_id, documents, profile, embedder, repo_opts) do
-    candidates =
+    existing = load_existing_embeddings(repo, documents, repo_opts)
+    prepared = prepare_embeddings(documents, bank_id, profile, embedder, existing)
+    store_embeddings(repo, prepared, repo_opts)
+    :ok
+  end
+
+  @doc """
+  Read the stored embeddings for `documents`. Split from `prepare_embeddings/5`
+  so a caller can keep this short read in its tenant scope and run the embedder
+  with no connection held.
+  """
+  @spec load_existing_embeddings(module(), [struct()], keyword()) :: map()
+  def load_existing_embeddings(repo, documents, repo_opts) do
+    ids =
       documents
       |> Enum.filter(&embeddable?/1)
       |> Enum.take(@max_embed_per_call)
+      |> Enum.map(& &1.id)
 
-    ids = Enum.map(candidates, & &1.id)
+    if ids == [] do
+      %{}
+    else
+      from(row in MentalModelEmbedding, where: row.document_id in ^ids)
+      |> repo.all(repo_opts)
+      |> Map.new(&{&1.document_id, &1})
+    end
+  end
 
-    existing =
-      if ids == [] do
-        %{}
-      else
-        from(row in MentalModelEmbedding, where: row.document_id in ^ids)
-        |> repo.all(repo_opts)
-        |> Map.new(&{&1.document_id, &1})
-      end
-
-    Enum.each(candidates, fn document ->
+  @doc """
+  Compute the embeddings that are missing or outdated. Performs no database work,
+  so it can run outside the tenant scope; returns rows for `store_embeddings/3`.
+  """
+  @spec prepare_embeddings([struct()], String.t(), map(), module(), map()) :: [map()]
+  def prepare_embeddings(documents, bank_id, profile, embedder, existing) do
+    documents
+    |> Enum.filter(&embeddable?/1)
+    |> Enum.take(@max_embed_per_call)
+    |> Enum.flat_map(fn document ->
       hash = content_hash(document)
 
       if outdated?(Map.get(existing, document.id), hash, profile) do
-        embed_and_store(repo, bank_id, document, hash, profile, embedder, repo_opts)
+        build_embedding(bank_id, document, hash, profile, embedder)
+      else
+        []
+      end
+    end)
+  end
+
+  @doc "Persist rows built by `prepare_embeddings/5` (best-effort, per row)."
+  @spec store_embeddings(module(), [map()], keyword()) :: :ok
+  def store_embeddings(repo, prepared, repo_opts) do
+    Enum.each(prepared, fn row ->
+      try do
+        now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+        %MentalModelEmbedding{
+          document_id: row.document_id,
+          bank_id: row.bank_id,
+          embedded_dim: row.embedded_dim,
+          embedded_model: row.embedded_model,
+          content_hash: row.content_hash,
+          embedding: Pgvector.new(row.embedding),
+          inserted_at: now,
+          updated_at: now
+        }
+        |> repo.insert(
+          Keyword.merge(repo_opts,
+            on_conflict:
+              {:replace,
+               [:bank_id, :embedded_dim, :embedded_model, :content_hash, :embedding, :updated_at]},
+            conflict_target: [:document_id]
+          )
+        )
+      rescue
+        _error -> :ok
       end
     end)
 
@@ -194,38 +248,26 @@ defmodule Foresight.Reflect.MentalModels do
       row.embedded_model != profile["model_id"]
   end
 
-  defp embed_and_store(repo, bank_id, document, hash, profile, embedder, repo_opts) do
+  defp build_embedding(bank_id, document, hash, profile, embedder) do
     case embedder.embed(embed_text(document), EmbeddingProfile.embedder_opts(profile)) do
       {:ok, values} when is_list(values) and values != [] ->
-        now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
-
-        %MentalModelEmbedding{
-          document_id: document.id,
-          bank_id: bank_id,
-          embedded_dim: profile["embedding_dim"],
-          embedded_model: profile["model_id"],
-          content_hash: hash,
-          embedding: Pgvector.new(values),
-          inserted_at: now,
-          updated_at: now
-        }
-        |> repo.insert(
-          Keyword.merge(repo_opts,
-            on_conflict:
-              {:replace,
-               [:bank_id, :embedded_dim, :embedded_model, :content_hash, :embedding, :updated_at]},
-            conflict_target: [:document_id]
-          )
-        )
-
-        :ok
+        [
+          %{
+            document_id: document.id,
+            bank_id: bank_id,
+            embedded_dim: profile["embedding_dim"],
+            embedded_model: profile["model_id"],
+            content_hash: hash,
+            embedding: values
+          }
+        ]
 
       _other ->
         # A failed embedding leaves the model lexically searchable; nothing to write.
-        :ok
+        []
     end
   rescue
-    _error -> :ok
+    _error -> []
   end
 
   # The synthesized content is what a query should match; the name is a label.
