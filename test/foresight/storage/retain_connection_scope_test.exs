@@ -8,11 +8,16 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
   """
   use ExUnit.Case, async: false
 
+  import Ecto.Query
+  import ExUnit.CaptureLog
+
   alias Ecto.Adapters.SQL
   alias Ecto.Migrator
   alias Foresight.Context
   alias Foresight.Schemas.Bank
   alias Foresight.Schemas.Document
+  alias Foresight.Schemas.Entity
+  alias Foresight.Schemas.MemoryUnit
   alias Foresight.TestSupport.PostgresHarness
 
   @moduletag :tier2
@@ -20,6 +25,7 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
 
   @role "retain_scope_writer"
   @repo_timeout_ms 1_000
+  @backfill_unit_count 201
 
   defmodule ProbeEmbedder do
     @moduledoc false
@@ -34,9 +40,27 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     def embed(text, opts) do
       send(self(), {:embedder_checked_out, text, Foresight.Repo.checked_out?()})
 
+      maybe_block_name_embedding(text)
+
       if slow_text?(text), do: Process.sleep(@slow_ms)
 
       Foresight.TestSupport.FakeEmbedder.embed(text, opts)
+    end
+
+    # Lets a test hold one retain at a known point in its pre-write model work
+    # (name embedding) while another retain commits a competing entity.
+    defp maybe_block_name_embedding(text) do
+      if Process.get(:probe_block_name) == text do
+        send(Process.get(:probe_owner), {:name_embedding_blocked, self()})
+
+        receive do
+          :release_name_embedding -> :ok
+        after
+          15_000 -> :ok
+        end
+      end
+
+      :ok
     end
 
     defp slow_text?(text) do
@@ -44,6 +68,23 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
         nil -> false
         prefix -> is_binary(text) and String.starts_with?(text, prefix)
       end
+    end
+  end
+
+  defmodule ProbeLLM do
+    @moduledoc false
+    @behaviour Foresight.LLM
+
+    @impl true
+    def complete_structured(prompt, messages, response_module, opts) do
+      send(self(), {:llm_checked_out, Foresight.Repo.checked_out?()})
+      Foresight.TestSupport.FakeLLM.complete_structured(prompt, messages, response_module, opts)
+    end
+
+    @impl true
+    def complete_json_schema(prompt, messages, schema, opts) do
+      send(self(), {:llm_checked_out, Foresight.Repo.checked_out?()})
+      Foresight.TestSupport.FakeLLM.complete_json_schema(prompt, messages, schema, opts)
     end
   end
 
@@ -145,6 +186,8 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     Application.delete_env(:foresight, :entity_semantic_recall)
     Process.delete(:probe_slow_prefix)
     Process.delete(:probe_converter_sleep_ms)
+    Process.delete(:probe_block_name)
+    Process.delete(:probe_owner)
 
     on_exit(fn ->
       restore(:backend, original_backend)
@@ -153,6 +196,8 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
       restore(:entity_semantic_recall, original_semantic)
       Process.delete(:probe_slow_prefix)
       Process.delete(:probe_converter_sleep_ms)
+      Process.delete(:probe_block_name)
+      Process.delete(:probe_owner)
     end)
 
     :ok
@@ -258,6 +303,156 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
 
     assert_received {:embedder_checked_out, _text, false}
     refute_received {:embedder_checked_out, _text, true}
+  end
+
+  test "consolidate runs its LLM and embedding work with no connection checked out" do
+    ctx = mode_c_ctx("consolidate-scope")
+
+    seed_facts!(ctx, [{"alice likes tea", ["user:alice"]}, {"alice likes coffee", ["user:alice"]}])
+
+    assert {:ok, %{"success" => true, "observations_created" => 1}} =
+             Foresight.consolidate(ctx, %{}, llm: ProbeLLM, embedder: ProbeEmbedder)
+
+    assert_received {:llm_checked_out, false}
+    refute_received {:llm_checked_out, true}
+    assert_received {:embedder_checked_out, _text, false}
+    refute_received {:embedder_checked_out, _text, true}
+  end
+
+  test "embedding backfill walks bounded chunks with no connection checked out" do
+    ctx = mode_c_ctx("backfill-scope")
+    seed_stale_units!(ctx, @backfill_unit_count)
+
+    capture_log(fn ->
+      assert {:ok, %{"updated_count" => @backfill_unit_count}} =
+               Foresight.Storage.Ecto.backfill_embeddings(
+                 ctx,
+                 %{"bank_id" => ctx.bank},
+                 repo: Foresight.Repo,
+                 embedder: ProbeEmbedder
+               )
+    end)
+
+    assert_received {:embedder_checked_out, _text, false}
+    refute_received {:embedder_checked_out, _text, true}
+  end
+
+  test "entity resolution inside the write transaction sees a concurrent retain's entity" do
+    Application.put_env(:foresight, :entity_semantic_recall, true)
+
+    ctx = mode_c_ctx("retain-entity-race")
+    test_pid = self()
+
+    # Hold this retain at entity-name embedding, which is before its write
+    # transaction, then let the other retain commit the entity it should merge with.
+    task =
+      Task.async(fn ->
+        Process.put(:probe_owner, test_pid)
+        Process.put(:probe_block_name, "Lisboa")
+
+        Foresight.retain(ctx, %{
+          "async" => false,
+          "items" => [
+            %{
+              "content" => "The harbour ferry leaves at dawn",
+              "context" => "chat",
+              "entities" => [%{"name" => "Lisboa", "type" => "LOCATION"}]
+            }
+          ]
+        })
+      end)
+
+    assert_receive {:name_embedding_blocked, blocked_pid}, 5_000
+
+    assert {:ok, %{"success" => true}} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "I live in Lisbon",
+                   "context" => "chat",
+                   "entities" => [%{"name" => "Lisbon", "type" => "LOCATION"}]
+                 }
+               ]
+             })
+
+    send(blocked_pid, :release_name_embedding)
+    assert {:ok, %{"success" => true}} = Task.await(task, 30_000)
+
+    entities =
+      Foresight.Tenancy.with_tenant_role(ctx, fn ->
+        Foresight.Repo.all(from(e in Entity, where: e.bank_id == ^ctx.bank))
+      end)
+
+    assert [entity] = entities
+    assert entity.normalized_name == "lisbon"
+    assert entity.mention_count == 2
+  end
+
+  defp seed_facts!(ctx, facts) do
+    profile = probe_profile()
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    Foresight.Tenancy.with_tenant_role(ctx, fn ->
+      Foresight.Repo.insert!(%Bank{id: ctx.bank, name: ctx.bank, mission: ""})
+
+      Enum.each(facts, fn {content, tags} ->
+        %MemoryUnit{}
+        |> MemoryUnit.changeset(%{
+          bank_id: ctx.bank,
+          fact_type: :experience,
+          content: content,
+          context: "test",
+          tags: tags,
+          embedded_by: profile["model_id"],
+          embedded_dim: profile["embedding_dim"],
+          mentioned_at: now,
+          occurred_at: now
+        })
+        |> Foresight.Repo.insert!()
+      end)
+    end)
+  end
+
+  defp seed_stale_units!(ctx, count) do
+    profile = probe_profile()
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    rows =
+      for index <- 1..count do
+        %{
+          id: Ecto.UUID.generate(),
+          bank_id: ctx.bank,
+          fact_type: :experience,
+          content: "stale fact #{index}",
+          context: "test",
+          tags: [],
+          metadata: %{},
+          proof_count: 1,
+          source_memory_ids: [],
+          observation_scopes: %{},
+          embedded_by: profile["model_id"],
+          embedded_dim: profile["embedding_dim"],
+          mentioned_at: now,
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+
+    Foresight.Tenancy.with_tenant_role(ctx, fn ->
+      Foresight.Repo.insert!(%Bank{id: ctx.bank, name: ctx.bank, mission: ""})
+      Foresight.Repo.insert_all(MemoryUnit, rows)
+    end)
+  end
+
+  defp probe_profile do
+    {:ok, profile} =
+      Foresight.Embeddings.Profile.resolve(%{},
+        embedder: ProbeEmbedder,
+        runtime_config: []
+      )
+
+    profile
   end
 
   defp mode_c_ctx(bank) do
