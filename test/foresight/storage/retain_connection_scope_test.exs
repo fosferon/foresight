@@ -9,7 +9,6 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
   use ExUnit.Case, async: false
 
   import Ecto.Query
-  import ExUnit.CaptureLog
 
   alias Ecto.Adapters.SQL
   alias Ecto.Migrator
@@ -323,15 +322,13 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     ctx = mode_c_ctx("backfill-scope")
     seed_stale_units!(ctx, @backfill_unit_count)
 
-    capture_log(fn ->
-      assert {:ok, %{"updated_count" => @backfill_unit_count}} =
-               Foresight.Storage.Ecto.backfill_embeddings(
-                 ctx,
-                 %{"bank_id" => ctx.bank},
-                 repo: Foresight.Repo,
-                 embedder: ProbeEmbedder
-               )
-    end)
+    assert {:ok, %{"updated_count" => @backfill_unit_count}} =
+             Foresight.Storage.Ecto.backfill_embeddings(
+               ctx,
+               %{"bank_id" => ctx.bank},
+               repo: Foresight.Repo,
+               embedder: ProbeEmbedder
+             )
 
     assert_received {:embedder_checked_out, _text, false}
     refute_received {:embedder_checked_out, _text, true}

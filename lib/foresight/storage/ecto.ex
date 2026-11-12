@@ -4635,7 +4635,7 @@ defmodule Foresight.Storage.Ecto do
         {chunk_updated, chunk_failed} =
           units
           |> Enum.filter(&EmbeddingProfile.stale?(&1, profile))
-          |> embed_stale_units(embedder, profile)
+          |> embed_units(embedder, profile)
           |> write_backfilled_embeddings(ctx, repo, opts, repo_opts)
 
         backfill_embedding_chunks(
@@ -4658,7 +4658,7 @@ defmodule Foresight.Storage.Ecto do
   defp after_memory_unit_id(query, after_id),
     do: where(query, [unit], unit.id > ^after_id)
 
-  defp embed_stale_units(stale_units, embedder, profile) do
+  defp embed_units(stale_units, embedder, profile) do
     Enum.map(stale_units, fn unit ->
       result =
         case embedder.embed(unit.content, EmbeddingProfile.embedder_opts(profile)) do
