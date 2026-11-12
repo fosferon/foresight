@@ -1,6 +1,8 @@
 defmodule Foresight.Storage.Ecto do
   @moduledoc false
 
+  require Logger
+
   @behaviour Foresight.Storage
 
   import Ecto.Query
@@ -4547,7 +4549,13 @@ defmodule Foresight.Storage.Ecto do
 
     :ok
   rescue
-    _error -> :ok
+    error ->
+      Logger.warning(
+        "#{inspect(__MODULE__)} could not index a refreshed mental model " <>
+          "(bank #{inspect(bank_id)}): #{Exception.message(error)}"
+      )
+
+      :ok
   end
 
   def backfill_embeddings(ctx, payload, opts) do
