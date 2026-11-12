@@ -1,6 +1,8 @@
 defmodule Foresight.Storage.Ecto do
   @moduledoc false
 
+  require Logger
+
   @behaviour Foresight.Storage
 
   import Ecto.Query
@@ -41,6 +43,7 @@ defmodule Foresight.Storage.Ecto do
 
   @default_limit 100
   @default_offset 0
+  @backfill_chunk_size 200
   @semantic_overfetch_multiplier 5
   @semantic_overfetch_min 100
   @graph_semantic_floor 0.7
@@ -111,40 +114,55 @@ defmodule Foresight.Storage.Ecto do
         |> Foresight.Retain.FactExtraction.extract(retain_extraction_opts(opts))
       end)
 
-    with_tenant_scope(ctx, repo, opts, fn ->
-      embedder = Keyword.fetch!(opts, :embedder)
-      repo_opts = tenant_repo_opts(ctx)
-      started_at = now()
-      runtime_cfg = runtime_config(opts)
+    embedder = Keyword.fetch!(opts, :embedder)
+    repo_opts = tenant_repo_opts(ctx)
+    started_at = now()
+    runtime_cfg = runtime_config(opts)
 
-      {resolved_runtime_config, runtime_config_ms} =
+    # The bank's runtime config (which may carry an embedding-profile override) is
+    # the only state the preparation phase needs from the database, so it gets its
+    # own short scope. In Mode C a scope is a checked-out connection, and the
+    # pool's checkout timeout counts everything run inside it: entity extraction
+    # and every embedding call below must happen with no connection held.
+    {resolved_runtime_config, runtime_config_ms} =
+      with_tenant_scope(ctx, repo, opts, fn ->
         timed_ms(fn ->
           resolve_runtime_bank_config(repo, ctx, repo_opts, runtime_cfg).config
         end)
+      end)
 
-      with {{:ok, profile}, embedding_profile_ms} <-
-             timed_ms(fn ->
-               EmbeddingProfile.resolve(resolved_runtime_config,
-                 embedder: embedder,
-                 runtime_config: runtime_cfg
-               )
-             end),
-           :ok <- ensure_nonempty_retain_extraction(extracted_items),
-           {{:ok, prepared_memory_units}, prepare_memory_units_ms} <-
-             timed_ms(fn ->
-               prepare_memory_unit_attrs(ctx.bank, extracted_items, embedder, profile)
-             end) do
-        base_result = %{
-          "success" => true,
-          "bank_id" => ctx.bank,
-          "items_count" => length(items),
-          "async" => false,
-          "usage" => nil,
-          "extraction" => extraction_report(extraction_stats)
-        }
+    with {{:ok, profile}, embedding_profile_ms} <-
+           timed_ms(fn ->
+             EmbeddingProfile.resolve(resolved_runtime_config,
+               embedder: embedder,
+               runtime_config: runtime_cfg
+             )
+           end),
+         :ok <- ensure_nonempty_retain_extraction(extracted_items),
+         {{:ok, prepared_memory_units, entity_plan}, prepare_memory_units_ms} <-
+           timed_ms(fn ->
+             with {:ok, prepared_memory_units} <-
+                    prepare_memory_unit_attrs(ctx.bank, extracted_items, embedder, profile),
+                  {:ok, entity_plan} <-
+                    prepare_entity_plan(opts, extracted_items, embedder, profile) do
+               {:ok, prepared_memory_units, entity_plan}
+             end
+           end) do
+      base_result = %{
+        "success" => true,
+        "bank_id" => ctx.bank,
+        "items_count" => length(items),
+        "async" => false,
+        "usage" => nil,
+        "extraction" => extraction_report(extraction_stats)
+      }
 
-        with {{:ok, %{memory_units: inserted, usage: usage}}, transaction_ms} <-
-               timed_ms(fn ->
+      # The write section is the only part that needs a tenant connection. Entity
+      # specs and name embeddings are already computed, so nothing in this scope
+      # calls the LLM or the embedder.
+      with {{:ok, %{memory_units: inserted, usage: usage}}, transaction_ms} <-
+             timed_ms(fn ->
+               with_tenant_scope(ctx, repo, opts, fn ->
                  with_deadlock_retry(fn ->
                    Multi.new()
                    |> Multi.insert(
@@ -168,14 +186,20 @@ defmodule Foresight.Storage.Ecto do
                      insert_prepared_memory_units(repo, prepared_memory_units, repo_opts)
                    end)
                    |> Multi.run(:entities, fn repo, %{memory_units: inserted} ->
+                     # Build the resolver snapshot here, after the advisory lock step
+                     # and on every deadlock retry, so it sees entities committed by a
+                     # concurrent retain that finished while this batch was extracting
+                     # and embedding. Only database reads happen here; the entity specs
+                     # and name embeddings were computed with no connection held.
+                     res_ctx =
+                       build_resolution_context(repo, ctx.bank, embedder, profile, repo_opts)
+
                      materialize_entities(
                        repo,
                        ctx.bank,
-                       Enum.zip(inserted, extracted_items),
-                       entity_extractor(opts),
-                       extractor_opts(opts),
-                       embedder,
-                       profile,
+                       Enum.zip(inserted, entity_plan.specs),
+                       res_ctx,
+                       entity_plan.name_embeddings,
                        repo_opts
                      )
                    end)
@@ -206,35 +230,35 @@ defmodule Foresight.Storage.Ecto do
                    end)
                    |> repo.transaction(repo_opts)
                  end)
-               end) do
+               end)
+             end) do
+        # Post-commit database work only: auto-consolidation's bank read and the
+        # memory_links graph (semantic + temporal), best-effort. Runs outside the
+        # retain transaction so ANN probes never hold write locks or poison the
+        # retain, in its own short tenant scope so the tenant prefix/role apply.
+        with_tenant_scope(ctx, repo, opts, fn ->
           maybe_enqueue_auto_consolidation(ctx, extracted_items, opts, repo_opts)
-
-          # Build the memory_links graph (semantic + temporal) post-commit, best-effort.
-          # Runs its own reads/writes outside the retain
-          # transaction so ANN probes never hold write locks or poison the retain;
-          # still inline within with_tenant_scope so tenant prefix/role apply, which
-          # is what makes the synchronous eval path get links without extra wiring.
           LinkConstruction.build_links(repo, ctx.bank, inserted, repo_opts)
+        end)
 
-          {:ok,
-           retain_result(
-             %{base_result | "items_count" => length(inserted), "usage" => usage},
-             payload,
-             extraction_ms,
-             runtime_config_ms,
-             embedding_profile_ms,
-             prepare_memory_units_ms,
-             transaction_ms
-           )}
-        else
-          {:error, _step, %Ecto.Changeset{} = changeset, _changes} ->
-            {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
+        {:ok,
+         retain_result(
+           %{base_result | "items_count" => length(inserted), "usage" => usage},
+           payload,
+           extraction_ms,
+           runtime_config_ms,
+           embedding_profile_ms,
+           prepare_memory_units_ms,
+           transaction_ms
+         )}
+      else
+        {:error, _step, %Ecto.Changeset{} = changeset, _changes} ->
+          {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
 
-          {:error, _step, %Error{} = error, _changes} ->
-            {:error, error}
-        end
+        {:error, _step, %Error{} = error, _changes} ->
+          {:error, error}
       end
-    end)
+    end
   end
 
   @impl true
@@ -2932,27 +2956,60 @@ defmodule Foresight.Storage.Ecto do
 
   @impl true
   def consolidate(ctx, payload, opts) when is_map(payload) do
+    repo = Keyword.fetch!(opts, :repo)
+    scope = fn fun -> with_tenant_scope(ctx, repo, opts, fun) end
+
+    # Consolidation's LLM merge and observation embeddings run in Phase A, which
+    # must not sit inside one long tenant scope in Mode C: each database read gets
+    # its own short scope and the per-chunk write transaction is scoped on its own.
     result =
-      with_tenant_scope(ctx, Keyword.fetch!(opts, :repo), opts, fn ->
-        Consolidation.consolidate(
-          ctx,
-          payload,
-          opts,
-          %{
-            repo_opts: &tenant_repo_opts/1,
-            fetch_bank: &fetch_bank/3,
-            consolidation_groups: &consolidation_groups/4,
-            pool_observations: &pool_observations/4,
-            resolve_source_facts: &resolve_consolidation_source_facts/4,
-            apply_prepared: &apply_prepared!/4,
-            stamp_failed: &stamp_consolidation_failed!/3,
-            lock_scope: &ConsolidationPersistence.lock_scope/4,
-            pending_unit_ids: &ConsolidationPersistence.pending_unit_ids/3,
-            refresh_mental_model: &refresh_mental_model!/6,
-            audit_log: &insert_mutation_audit_log/7
-          }
-        )
-      end)
+      Consolidation.consolidate(
+        ctx,
+        payload,
+        opts,
+        %{
+          repo_opts: &tenant_repo_opts/1,
+          fetch_bank: fn repo, bank_id, repo_opts ->
+            scope.(fn -> fetch_bank(repo, bank_id, repo_opts) end)
+          end,
+          consolidation_groups: fn repo, bank_id, payload, repo_opts ->
+            scope.(fn ->
+              consolidation_groups(repo, bank_id, payload, repo_opts)
+            end)
+          end,
+          pool_observations: fn repo, bank_id, scope_key, repo_opts ->
+            scope.(fn -> pool_observations(repo, bank_id, scope_key, repo_opts) end)
+          end,
+          resolve_source_facts: fn repo, bank_id, source_ids, repo_opts ->
+            scope.(fn ->
+              resolve_consolidation_source_facts(repo, bank_id, source_ids, repo_opts)
+            end)
+          end,
+          apply_prepared: &apply_prepared!/4,
+          stamp_failed: fn repo, unit_ids, repo_opts ->
+            scope.(fn -> stamp_consolidation_failed!(repo, unit_ids, repo_opts) end)
+          end,
+          lock_scope: &ConsolidationPersistence.lock_scope/4,
+          pending_unit_ids: &ConsolidationPersistence.pending_unit_ids/3,
+          refresh_mental_model: &refresh_mental_model!/6,
+          audit_log: fn repo, audit_ctx, action, request, response, repo_opts, started_at ->
+            scope.(fn ->
+              insert_mutation_audit_log(
+                repo,
+                audit_ctx,
+                action,
+                request,
+                response,
+                repo_opts,
+                started_at
+              )
+            end)
+          end,
+          transaction: fn repo, repo_opts, fun ->
+            scope.(fn -> repo.transaction(fun, repo_opts) end)
+          end
+        }
+      )
 
     maybe_enqueue_consolidation_webhooks(result, ctx, opts)
   end
@@ -4316,100 +4373,85 @@ defmodule Foresight.Storage.Ecto do
     repo = Keyword.fetch!(opts, :repo)
     bank_id = Map.get(payload, "bank_id", ctx.bank)
     mental_model_id = Map.get(payload, "mental_model_id")
+    repo_opts = tenant_repo_opts(ctx)
 
-    with_tenant_scope(ctx, repo, opts, fn ->
-      repo_opts = tenant_repo_opts(ctx)
-
-      with mental_model_id when is_binary(mental_model_id) and mental_model_id != "" <-
+    with mental_model_id when is_binary(mental_model_id) and mental_model_id != "" <-
+           mental_model_id,
+         {:ok, %{document: document, metadata: metadata, source_query: source_query}} <-
+           load_mental_model_for_refresh(ctx, repo, opts, bank_id, mental_model_id, repo_opts),
+         {:ok, reflect_result} <-
+           reflect(
+             ctx,
+             Map.merge(Map.get(metadata, "trigger", %{}), %{
+               "query" => source_query,
+               "tags" => document.tags || [],
+               "max_tokens" => Map.get(metadata, "max_tokens", 2048),
+               "exclude_mental_model_ids" => [mental_model_id]
+             }),
+             opts
+           ),
+         refreshed_at = format_datetime(now()),
+         {:ok, updated} <-
+           write_refreshed_mental_model(
+             ctx,
+             repo,
+             opts,
+             bank_id,
              mental_model_id,
-           %Document{} = document <-
-             bank_document_record(repo, bank_id, mental_model_id, repo_opts),
-           metadata when is_map(metadata) <- document.metadata || %{},
-           "mental_model" <- metadata["document_type"],
-           source_query when is_binary(source_query) and source_query != "" <-
-             metadata["source_query"],
-           {:ok, reflect_result} <-
-             reflect(
-               ctx,
-               Map.merge(Map.get(metadata, "trigger", %{}), %{
-                 "query" => source_query,
-                 "tags" => document.tags || [],
-                 "max_tokens" => Map.get(metadata, "max_tokens", 2048),
-                 "exclude_mental_model_ids" => [mental_model_id]
-               }),
-               opts
-             ) do
-        refreshed_at = format_datetime(now())
+             reflect_result,
+             refreshed_at,
+             repo_opts
+           ) do
+      maybe_index_refreshed_mental_model(ctx, repo, opts, bank_id, updated, repo_opts)
 
-        history =
-          maybe_record_mental_model_history(
-            metadata,
-            document.original_text,
-            metadata["reflect_response"]
-          )
+      {:ok,
+       %{
+         "operation" => "refresh_mental_model",
+         "bank_id" => bank_id,
+         "mental_model_id" => mental_model_id,
+         "content_updated" => true,
+         "last_refreshed_at" => refreshed_at
+       }}
+    else
+      nil ->
+        {:error, Error.new(:invalid_request, %{message: "mental_model_id is required"})}
 
-        updated_attrs =
-          mental_model_document_patch(document, %{})
-          |> Map.put(:original_text, reflect_result["text"] || document.original_text)
-          |> Map.put(
-            :metadata,
-            metadata
-            |> Map.put("document_type", "mental_model")
-            |> Map.put("reflect_response", reflect_result)
-            |> Map.put("last_refreshed_at", refreshed_at)
-            |> Map.put("is_stale", false)
-            |> maybe_put_history(history)
-          )
+      "" ->
+        {:error, Error.new(:invalid_request, %{message: "mental_model_id is required"})}
 
-        document
-        |> Document.changeset(updated_attrs)
-        |> repo.update(repo_opts)
-        |> case do
-          {:ok, updated} ->
-            # Index the fresh content now so the next reflect ranks it semantically
-            # without a lazy re-embed on its hot path.
-            case reflect_embedding_profile(repo, ctx, repo_opts, opts) do
-              nil ->
-                :ok
+      {:error, %Error{} = error} ->
+        {:error, error}
 
-              profile ->
-                Foresight.Reflect.MentalModels.ensure_embeddings(
-                  repo,
-                  bank_id,
-                  [updated],
-                  profile,
-                  Keyword.fetch!(opts, :embedder),
-                  repo_opts
-                )
-            end
+      _other ->
+        {:error, Error.new(:not_found, %{message: "mental model not found"})}
+    end
+  end
 
-            {:ok,
-             %{
-               "operation" => "refresh_mental_model",
-               "bank_id" => bank_id,
-               "mental_model_id" => mental_model_id,
-               "content_updated" => true,
-               "last_refreshed_at" => refreshed_at
-             }}
-
-          {:error, %Ecto.Changeset{} = changeset} ->
-            {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
-        end
-      else
+  # Reflect is a slow LLM pipeline, so the document is read in one short scoped
+  # call and the refresh runs with no tenant connection checked out.
+  defp load_mental_model_for_refresh(
+         ctx,
+         repo,
+         opts,
+         bank_id,
+         mental_model_id,
+         repo_opts
+       ) do
+    with_tenant_scope(ctx, repo, opts, fn ->
+      case bank_document_record(repo, bank_id, mental_model_id, repo_opts) do
         %Document{id: nil} ->
           {:error, Error.new(:not_found, %{message: "mental model not found"})}
 
-        %Document{} ->
-          {:error, Error.new(:not_found, %{message: "mental model not found"})}
+        %Document{} = document ->
+          metadata = document.metadata || %{}
+          source_query = metadata["source_query"]
 
-        nil ->
-          {:error, Error.new(:invalid_request, %{message: "mental_model_id is required"})}
-
-        "" ->
-          {:error, Error.new(:invalid_request, %{message: "mental_model_id is required"})}
-
-        {:error, %Error{} = error} ->
-          {:error, error}
+          if metadata["document_type"] == "mental_model" and is_binary(source_query) and
+               source_query != "" do
+            {:ok, %{document: document, metadata: metadata, source_query: source_query}}
+          else
+            {:error, Error.new(:not_found, %{message: "mental model not found"})}
+          end
 
         _other ->
           {:error, Error.new(:not_found, %{message: "mental model not found"})}
@@ -4417,58 +4459,280 @@ defmodule Foresight.Storage.Ecto do
     end)
   end
 
+  # Short scoped write: re-read the row so a concurrent edit between the reflect
+  # and the update is not clobbered, then persist the fresh model content.
+  defp write_refreshed_mental_model(
+         ctx,
+         repo,
+         opts,
+         bank_id,
+         mental_model_id,
+         reflect_result,
+         refreshed_at,
+         repo_opts
+       ) do
+    with_tenant_scope(ctx, repo, opts, fn ->
+      case bank_document_record(repo, bank_id, mental_model_id, repo_opts) do
+        %Document{id: nil} ->
+          {:error, Error.new(:not_found, %{message: "mental model not found"})}
+
+        %Document{} = document ->
+          metadata = document.metadata || %{}
+
+          if metadata["document_type"] == "mental_model" do
+            history =
+              maybe_record_mental_model_history(
+                metadata,
+                document.original_text,
+                metadata["reflect_response"]
+              )
+
+            updated_attrs =
+              mental_model_document_patch(document, %{})
+              |> Map.put(:original_text, reflect_result["text"] || document.original_text)
+              |> Map.put(
+                :metadata,
+                metadata
+                |> Map.put("document_type", "mental_model")
+                |> Map.put("reflect_response", reflect_result)
+                |> Map.put("last_refreshed_at", refreshed_at)
+                |> Map.put("is_stale", false)
+                |> maybe_put_history(history)
+              )
+
+            case document |> Document.changeset(updated_attrs) |> repo.update(repo_opts) do
+              {:ok, updated} ->
+                {:ok, updated}
+
+              {:error, %Ecto.Changeset{} = changeset} ->
+                {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
+            end
+          else
+            {:error, Error.new(:not_found, %{message: "mental model not found"})}
+          end
+
+        _other ->
+          {:error, Error.new(:not_found, %{message: "mental model not found"})}
+      end
+    end)
+  end
+
+  # Index the fresh content now so the next reflect ranks it semantically without
+  # a lazy re-embed on its hot path. The stored-embedding read and the write are
+  # short scoped calls; the embedder itself runs between them with no connection.
+  defp maybe_index_refreshed_mental_model(ctx, repo, opts, bank_id, document, repo_opts) do
+    {profile, _ms} =
+      with_tenant_scope(ctx, repo, opts, fn ->
+        timed_ms(fn -> reflect_embedding_profile(repo, ctx, repo_opts, opts) end)
+      end)
+
+    if is_map(profile) do
+      embedder = Keyword.fetch!(opts, :embedder)
+
+      existing =
+        with_tenant_scope(ctx, repo, opts, fn ->
+          Foresight.Reflect.MentalModels.load_existing_embeddings(repo, [document], repo_opts)
+        end)
+
+      prepared =
+        Foresight.Reflect.MentalModels.prepare_embeddings(
+          [document],
+          bank_id,
+          profile,
+          embedder,
+          existing
+        )
+
+      with_tenant_scope(ctx, repo, opts, fn ->
+        Foresight.Reflect.MentalModels.store_embeddings(repo, prepared, repo_opts)
+      end)
+    end
+
+    :ok
+  rescue
+    error ->
+      Logger.warning(
+        "#{inspect(__MODULE__)} could not index a refreshed mental model " <>
+          "(bank #{inspect(bank_id)}): #{Exception.message(error)}"
+      )
+
+      :ok
+  end
+
   def backfill_embeddings(ctx, payload, opts) do
     repo = Keyword.fetch!(opts, :repo)
+    embedder = Keyword.fetch!(opts, :embedder)
+    runtime_cfg = Keyword.get(opts, :runtime_config, runtime_config(opts))
+    bank_id = Map.get(payload, "bank_id", ctx.bank)
+    repo_opts = tenant_repo_opts(ctx)
 
-    with_tenant_scope(ctx, repo, opts, fn ->
-      repo_opts = tenant_repo_opts(ctx)
-      embedder = Keyword.fetch!(opts, :embedder)
-      runtime_cfg = Keyword.get(opts, :runtime_config, runtime_config(opts))
-      bank_id = Map.get(payload, "bank_id", ctx.bank)
+    with {:ok, profile} <- payload_embedding_profile(payload, runtime_cfg, opts) do
+      # Walk the bank in bounded chunks: a short scoped read of one chunk, the
+      # embedder calls for its stale units with no connection checked out, then a
+      # short scoped write. Embedding a whole bank is the slow part; it must not
+      # hold a Mode C connection or buffer every stale unit's vector at once.
+      {updated_count, failed_ids} =
+        backfill_embedding_chunks(
+          ctx,
+          repo,
+          opts,
+          embedder,
+          bank_id,
+          profile,
+          repo_opts,
+          nil,
+          0,
+          []
+        )
 
-      with {:ok, profile} <- payload_embedding_profile(payload, runtime_cfg, opts) do
-        stale_units =
-          from(unit in MemoryUnit, where: unit.bank_id == ^bank_id)
-          |> repo.all(repo_opts)
+      if failed_ids == [] do
+        {:ok,
+         %{
+           "bank_id" => bank_id,
+           "updated_count" => updated_count,
+           "target_profile" => profile
+         }}
+      else
+        {:error,
+         Error.new(:unavailable, %{
+           message: "embedding backfill failed for one or more memory units",
+           bank_id: bank_id,
+           failed_ids: Enum.reverse(failed_ids),
+           target_profile: profile
+         })}
+      end
+    end
+  end
+
+  defp backfill_embedding_chunks(
+         ctx,
+         repo,
+         opts,
+         embedder,
+         bank_id,
+         profile,
+         repo_opts,
+         after_id,
+         updated_count,
+         failed_ids
+       ) do
+    chunk =
+      with_tenant_scope(ctx, repo, opts, fn ->
+        from(unit in MemoryUnit,
+          where: unit.bank_id == ^bank_id,
+          order_by: [asc: unit.id],
+          limit: @backfill_chunk_size
+        )
+        |> after_memory_unit_id(after_id)
+        |> repo.all(repo_opts)
+      end)
+
+    case chunk do
+      [] ->
+        {updated_count, failed_ids}
+
+      units ->
+        {chunk_updated, chunk_failed} =
+          units
           |> Enum.filter(&EmbeddingProfile.stale?(&1, profile))
+          |> embed_units(embedder, profile)
+          |> write_backfilled_embeddings(ctx, repo, opts, repo_opts)
 
-        {updated_count, failed_ids} =
-          Enum.reduce(stale_units, {0, []}, fn unit, {updated_count, failed_ids} ->
-            case embedder.embed(unit.content, EmbeddingProfile.embedder_opts(profile)) do
-              {:ok, embedding} ->
-                attrs =
-                  %{
-                    embedded_by: profile["model_id"],
-                    embedded_dim: profile["embedding_dim"]
-                  }
-                  |> Map.merge(vector_attrs(profile, embedding))
+        backfill_embedding_chunks(
+          ctx,
+          repo,
+          opts,
+          embedder,
+          bank_id,
+          profile,
+          repo_opts,
+          List.last(units).id,
+          updated_count + chunk_updated,
+          chunk_failed ++ failed_ids
+        )
+    end
+  end
 
-                case unit |> MemoryUnit.changeset(attrs) |> repo.update(repo_opts) do
-                  {:ok, _updated_unit} -> {updated_count + 1, failed_ids}
-                  {:error, _changeset} -> {updated_count, [unit.id | failed_ids]}
-                end
+  defp after_memory_unit_id(query, nil), do: query
 
-              {:error, _reason} ->
-                {updated_count, [unit.id | failed_ids]}
-            end
-          end)
+  defp after_memory_unit_id(query, after_id),
+    do: where(query, [unit], unit.id > ^after_id)
 
-        if failed_ids == [] do
-          {:ok,
-           %{
-             "bank_id" => bank_id,
-             "updated_count" => updated_count,
-             "target_profile" => profile
-           }}
-        else
-          {:error,
-           Error.new(:unavailable, %{
-             message: "embedding backfill failed for one or more memory units",
-             bank_id: bank_id,
-             failed_ids: Enum.reverse(failed_ids),
-             target_profile: profile
-           })}
+  defp embed_units(stale_units, embedder, profile) do
+    Enum.map(stale_units, fn unit ->
+      result =
+        case embedder.embed(unit.content, EmbeddingProfile.embedder_opts(profile)) do
+          {:ok, embedding} ->
+            attrs =
+              %{
+                embedded_by: profile["model_id"],
+                embedded_dim: profile["embedding_dim"]
+              }
+              |> Map.merge(vector_attrs(profile, embedding))
+
+            {:ok, attrs}
+
+          {:error, _reason} ->
+            :error
         end
+
+      {unit, result}
+    end)
+  end
+
+  defp write_backfilled_embeddings(embedded, ctx, repo, opts, repo_opts) do
+    if embedded == [] do
+      {0, []}
+    else
+      with_tenant_scope(ctx, repo, opts, fn ->
+        Enum.reduce(embedded, {0, []}, fn
+          {unit, {:ok, attrs}}, {updated_count, failed_ids} ->
+            case unit |> MemoryUnit.changeset(attrs) |> repo.update(repo_opts) do
+              {:ok, _updated_unit} -> {updated_count + 1, failed_ids}
+              {:error, _changeset} -> {updated_count, [unit.id | failed_ids]}
+            end
+
+          {unit, :error}, {updated_count, failed_ids} ->
+            {updated_count, [unit.id | failed_ids]}
+        end)
+      end)
+    end
+  end
+
+  # Extract entity mentions and precompute the name embeddings OUTSIDE the tenant
+  # scope. Entity extraction may call the LLM and name embedding may call a remote
+  # provider; neither needs a database connection. The resolver's batch-start
+  # snapshot is built later, inside the write transaction, so it sees entities a
+  # concurrent retain committed after this preparation phase.
+  defp prepare_entity_plan(opts, items, embedder, profile) do
+    extractor = entity_extractor(opts)
+    extractor_opts = extractor_opts(opts)
+
+    specs =
+      Enum.map(items, fn item ->
+        item_entity_specs(item, extractor, extractor_opts)
+      end)
+
+    names =
+      specs
+      |> Enum.flat_map(fn item_specs -> Enum.map(item_specs, & &1.name) end)
+      |> Enum.uniq()
+
+    name_embeddings =
+      if semantic_resolution?(embedder, profile),
+        do: embed_entity_names(names, embedder, profile),
+        else: %{}
+
+    {:ok, %{specs: specs, name_embeddings: name_embeddings}}
+  end
+
+  defp embed_entity_names(names, embedder, profile) do
+    opts = EmbeddingProfile.embedder_opts(profile)
+
+    Map.new(names, fn name ->
+      case embedder.embed(name, opts) do
+        {:ok, vector} when is_list(vector) and vector != [] -> {name, vector}
+        _ -> {name, nil}
       end
     end)
   end
@@ -5057,26 +5321,19 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
+  # `res_ctx` (the resolver's batch-start snapshot) is built inside the retain
+  # transaction, immediately after the advisory lock step, and `name_embeddings`
+  # is computed before the transaction. This function therefore performs database
+  # reads and writes only: no entity extraction and no embedder calls.
   defp materialize_entities(
          repo,
          bank_id,
          inserted_pairs,
-         extractor,
-         extractor_opts,
-         embedder,
-         profile,
+         res_ctx,
+         name_embeddings,
          repo_opts
        ) do
-    # Freeze fuzzy-resolution candidates to the bank state BEFORE this retain creates
-    # any entity — faithful to Hindsight loading candidates once per batch, so two new
-    # entities in the same retain (e.g. "Spanish course" and "pottery course") never
-    # fuzzy-merge into each other. Exact-name dedup still runs live per item, so a name
-    # repeated across items collapses to one entity.
-    res_ctx = build_resolution_context(repo, bank_id, embedder, profile, repo_opts)
-
-    Enum.reduce_while(inserted_pairs, {:ok, []}, fn {memory_unit, item}, {:ok, acc} ->
-      entity_specs = item_entity_specs(item, extractor, extractor_opts)
-
+    Enum.reduce_while(inserted_pairs, {:ok, []}, fn {memory_unit, entity_specs}, {:ok, acc} ->
       with {:ok, entity_ids} <-
              upsert_entities(
                repo,
@@ -5084,6 +5341,7 @@ defmodule Foresight.Storage.Ecto do
                entity_specs,
                memory_unit.mentioned_at,
                res_ctx,
+               name_embeddings,
                repo_opts
              ),
            {:ok, _} <- link_memory_unit_entities(repo, memory_unit.id, entity_ids, repo_opts),
@@ -5103,6 +5361,8 @@ defmodule Foresight.Storage.Ecto do
   # entity set (frozen so same-batch creations are not fuzzy candidates), the
   # co-occurrence index as it stood before this retain, and the semantic-recall
   # config (off unless explicitly enabled AND an embedder + profile are present).
+  # Built inside the write transaction so it includes entities committed by a
+  # concurrent retain after this batch's model work began.
   defp build_resolution_context(repo, bank_id, embedder, profile, repo_opts) do
     bank_entities = load_bank_entities(repo, bank_id, repo_opts)
 
@@ -5111,11 +5371,14 @@ defmodule Foresight.Storage.Ecto do
       prebatch_ids: MapSet.new(bank_entities, & &1.id),
       bank_entities: bank_entities,
       cooccurrence: build_cooccurrence_index(repo, bank_id, repo_opts),
-      semantic?: semantic_recall_enabled?() and not is_nil(embedder) and is_map(profile),
+      semantic?: semantic_resolution?(embedder, profile),
       embedder: embedder,
       profile: profile
     }
   end
+
+  defp semantic_resolution?(embedder, profile),
+    do: semantic_recall_enabled?() and not is_nil(embedder) and is_map(profile)
 
   # Resolve each mention to an entity id, faithful to Hindsight's entity_resolver:
   #
@@ -5129,7 +5392,15 @@ defmodule Foresight.Storage.Ecto do
   # `entity_specs` are %{name, type}. `nearby` for the co-occurrence signal is the
   # other entity names in this same item. `res_ctx` is the batch-start snapshot from
   # build_resolution_context/5.
-  defp upsert_entities(repo, bank_id, entity_specs, mentioned_at, res_ctx, repo_opts) do
+  defp upsert_entities(
+         repo,
+         bank_id,
+         entity_specs,
+         mentioned_at,
+         res_ctx,
+         name_embeddings,
+         repo_opts
+       ) do
     names = Enum.map(entity_specs, & &1.name)
 
     entity_ids =
@@ -5142,7 +5413,9 @@ defmodule Foresight.Storage.Ecto do
 
           nil ->
             nearby = Enum.reject(names, &(&1 == name))
-            candidates = scorer_candidates(repo, bank_id, name, res_ctx, repo_opts)
+
+            candidates =
+              scorer_candidates(repo, bank_id, name, res_ctx, name_embeddings, repo_opts)
 
             case Resolution.resolve(name, candidates, nearby: nearby, event_date: mentioned_at) do
               {:merge, id} ->
@@ -5157,6 +5430,7 @@ defmodule Foresight.Storage.Ecto do
                   type,
                   mentioned_at,
                   res_ctx,
+                  name_embeddings,
                   repo_opts
                 )
             end
@@ -5193,6 +5467,7 @@ defmodule Foresight.Storage.Ecto do
          type,
          mentioned_at,
          res_ctx,
+         name_embeddings,
          repo_opts
        ) do
     attrs = %{
@@ -5207,7 +5482,7 @@ defmodule Foresight.Storage.Ecto do
 
     case %Entity{} |> Entity.changeset(attrs) |> repo.insert(repo_opts) do
       {:ok, saved} ->
-        maybe_store_name_embedding(repo, saved, name, res_ctx, repo_opts)
+        maybe_store_name_embedding(repo, saved, name, res_ctx, name_embeddings, repo_opts)
         saved.id
 
       {:error, changeset} ->
@@ -5218,11 +5493,19 @@ defmodule Foresight.Storage.Ecto do
   # Persist the new entity's canonical-name embedding so future retains can
   # resolve semantic variants to it. No-op when semantic recall is disabled or the
   # embedder fails — resolution simply degrades to lexical for this entity.
-  defp maybe_store_name_embedding(_repo, _entity, _name, %{semantic?: false}, _repo_opts), do: :ok
+  defp maybe_store_name_embedding(_repo, _entity, _name, %{semantic?: false}, _embeddings, _opts),
+    do: :ok
 
-  defp maybe_store_name_embedding(repo, entity, name, res_ctx, repo_opts) do
-    case res_ctx.embedder.embed(name, EmbeddingProfile.embedder_opts(res_ctx.profile)) do
-      {:ok, vector} when is_list(vector) and vector != [] ->
+  defp maybe_store_name_embedding(
+         repo,
+         entity,
+         name,
+         res_ctx,
+         name_embeddings,
+         repo_opts
+       ) do
+    case Map.get(name_embeddings, name) do
+      vector when is_list(vector) and vector != [] ->
         repo.insert(
           %EntityEmbedding{
             entity_id: entity.id,
@@ -5279,12 +5562,12 @@ defmodule Foresight.Storage.Ecto do
   # from trigram/substring (semantic 0.0); the semantic arm unions in embedding-
   # similar entities carrying their cosine. Both arms are restricted to the batch-start
   # entity set so same-retain creations are never candidates.
-  defp scorer_candidates(repo, bank_id, name, res_ctx, repo_opts) do
+  defp scorer_candidates(repo, bank_id, name, res_ctx, name_embeddings, repo_opts) do
     lexical_rows = lexical_candidate_rows(repo, bank_id, name, res_ctx, repo_opts)
 
     semantic_rows =
       if res_ctx.semantic?,
-        do: semantic_candidate_rows(repo, bank_id, name, res_ctx, repo_opts),
+        do: semantic_candidate_rows(repo, bank_id, name, res_ctx, name_embeddings, repo_opts),
         else: []
 
     merge_candidate_rows(lexical_rows, semantic_rows, res_ctx.cooccurrence)
@@ -5307,9 +5590,9 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
-  defp semantic_candidate_rows(repo, bank_id, name, res_ctx, repo_opts) do
-    case res_ctx.embedder.embed(name, EmbeddingProfile.embedder_opts(res_ctx.profile)) do
-      {:ok, vector} when is_list(vector) and vector != [] ->
+  defp semantic_candidate_rows(repo, bank_id, name, res_ctx, name_embeddings, repo_opts) do
+    case Map.get(name_embeddings, name) do
+      vector when is_list(vector) and vector != [] ->
         mvec = Pgvector.new(vector)
         dim = res_ctx.profile["embedding_dim"]
         max_distance = 1.0 - semantic_similarity_threshold()
