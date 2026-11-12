@@ -12,13 +12,18 @@ All notable changes to this project are documented here. This project adheres to
   before the tenant-scoped write section, so a slow converter or embedder cannot
   exhaust the pool or exceed the connection's checkout timeout in Mode C.
 - Entity-name embeddings are computed alongside the other pre-write work, so the
-  entity-materialisation step inside the retain transaction performs database
-  writes only.
+  entity-materialisation step inside the retain transaction makes no LLM or
+  embedder calls. Its resolver snapshot is built inside that transaction, after
+  the write lock, so entities committed by a concurrent retain remain candidates
+  for fuzzy merging.
 - File retain uses the same connection-free conversion and embedding phases as
   a direct retain, and links are built after commit in their own short scope.
 - Consolidation, mental-model refresh and embedding backfill were reshaped the
   same way: LLM and embedding calls run between short tenant-scoped reads and
   writes rather than inside one long-lived tenant scope.
+- Embedding backfill walks a bank in bounded chunks, reading one chunk, embedding
+  it with no connection held, and writing it before moving on, instead of
+  buffering every stale unit's vector for a single write.
 
 ## [0.4.0] — 2026-11-10
 
