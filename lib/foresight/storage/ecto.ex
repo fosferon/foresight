@@ -43,6 +43,7 @@ defmodule Foresight.Storage.Ecto do
 
   @default_limit 100
   @default_offset 0
+  @backfill_chunk_size 200
   @semantic_overfetch_multiplier 5
   @semantic_overfetch_min 100
   @graph_semantic_floor 0.7
@@ -4566,50 +4567,23 @@ defmodule Foresight.Storage.Ecto do
     repo_opts = tenant_repo_opts(ctx)
 
     with {:ok, profile} <- payload_embedding_profile(payload, runtime_cfg, opts) do
-      # Read the stale units in a short scope, embed them with no connection
-      # checked out, then write the updates in another short scope. Embedding a
-      # whole bank is the slow part; it must not hold a Mode C connection.
-      stale_units =
-        with_tenant_scope(ctx, repo, opts, fn ->
-          from(unit in MemoryUnit, where: unit.bank_id == ^bank_id)
-          |> repo.all(repo_opts)
-          |> Enum.filter(&EmbeddingProfile.stale?(&1, profile))
-        end)
-
-      embedded =
-        Enum.map(stale_units, fn unit ->
-          result =
-            case embedder.embed(unit.content, EmbeddingProfile.embedder_opts(profile)) do
-              {:ok, embedding} ->
-                attrs =
-                  %{
-                    embedded_by: profile["model_id"],
-                    embedded_dim: profile["embedding_dim"]
-                  }
-                  |> Map.merge(vector_attrs(profile, embedding))
-
-                {:ok, attrs}
-
-              {:error, _reason} ->
-                :error
-            end
-
-          {unit, result}
-        end)
-
+      # Walk the bank in bounded chunks: a short scoped read of one chunk, the
+      # embedder calls for its stale units with no connection checked out, then a
+      # short scoped write. Embedding a whole bank is the slow part; it must not
+      # hold a Mode C connection or buffer every stale unit's vector at once.
       {updated_count, failed_ids} =
-        with_tenant_scope(ctx, repo, opts, fn ->
-          Enum.reduce(embedded, {0, []}, fn
-            {unit, {:ok, attrs}}, {updated_count, failed_ids} ->
-              case unit |> MemoryUnit.changeset(attrs) |> repo.update(repo_opts) do
-                {:ok, _updated_unit} -> {updated_count + 1, failed_ids}
-                {:error, _changeset} -> {updated_count, [unit.id | failed_ids]}
-              end
-
-            {unit, :error}, {updated_count, failed_ids} ->
-              {updated_count, [unit.id | failed_ids]}
-          end)
-        end)
+        backfill_embedding_chunks(
+          ctx,
+          repo,
+          opts,
+          embedder,
+          bank_id,
+          profile,
+          repo_opts,
+          nil,
+          0,
+          []
+        )
 
       if failed_ids == [] do
         {:ok,
@@ -4630,11 +4604,107 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
+  defp backfill_embedding_chunks(
+         ctx,
+         repo,
+         opts,
+         embedder,
+         bank_id,
+         profile,
+         repo_opts,
+         after_id,
+         updated_count,
+         failed_ids
+       ) do
+    chunk =
+      with_tenant_scope(ctx, repo, opts, fn ->
+        from(unit in MemoryUnit,
+          where: unit.bank_id == ^bank_id,
+          order_by: [asc: unit.id],
+          limit: @backfill_chunk_size
+        )
+        |> after_memory_unit_id(after_id)
+        |> repo.all(repo_opts)
+      end)
+
+    case chunk do
+      [] ->
+        {updated_count, failed_ids}
+
+      units ->
+        {chunk_updated, chunk_failed} =
+          units
+          |> Enum.filter(&EmbeddingProfile.stale?(&1, profile))
+          |> embed_stale_units(embedder, profile)
+          |> write_backfilled_embeddings(ctx, repo, opts, repo_opts)
+
+        backfill_embedding_chunks(
+          ctx,
+          repo,
+          opts,
+          embedder,
+          bank_id,
+          profile,
+          repo_opts,
+          List.last(units).id,
+          updated_count + chunk_updated,
+          chunk_failed ++ failed_ids
+        )
+    end
+  end
+
+  defp after_memory_unit_id(query, nil), do: query
+
+  defp after_memory_unit_id(query, after_id),
+    do: where(query, [unit], unit.id > ^after_id)
+
+  defp embed_stale_units(stale_units, embedder, profile) do
+    Enum.map(stale_units, fn unit ->
+      result =
+        case embedder.embed(unit.content, EmbeddingProfile.embedder_opts(profile)) do
+          {:ok, embedding} ->
+            attrs =
+              %{
+                embedded_by: profile["model_id"],
+                embedded_dim: profile["embedding_dim"]
+              }
+              |> Map.merge(vector_attrs(profile, embedding))
+
+            {:ok, attrs}
+
+          {:error, _reason} ->
+            :error
+        end
+
+      {unit, result}
+    end)
+  end
+
+  defp write_backfilled_embeddings(embedded, ctx, repo, opts, repo_opts) do
+    if embedded == [] do
+      {0, []}
+    else
+      with_tenant_scope(ctx, repo, opts, fn ->
+        Enum.reduce(embedded, {0, []}, fn
+          {unit, {:ok, attrs}}, {updated_count, failed_ids} ->
+            case unit |> MemoryUnit.changeset(attrs) |> repo.update(repo_opts) do
+              {:ok, _updated_unit} -> {updated_count + 1, failed_ids}
+              {:error, _changeset} -> {updated_count, [unit.id | failed_ids]}
+            end
+
+          {unit, :error}, {updated_count, failed_ids} ->
+            {updated_count, [unit.id | failed_ids]}
+        end)
+      end)
+    end
+  end
+
   # Extract entity mentions and precompute the name embeddings OUTSIDE the tenant
   # scope. Entity extraction may call the LLM and name embedding may call a remote
   # provider; neither needs a database connection. The resolver's batch-start
-  # snapshot is the only database read, so it gets its own short scoped call.
-  defp prepare_entity_plan(ctx, repo, opts, items, embedder, profile, repo_opts) do
+  # snapshot is built later, inside the write transaction, so it sees entities a
+  # concurrent retain committed after this preparation phase.
+  defp prepare_entity_plan(opts, items, embedder, profile) do
     extractor = entity_extractor(opts)
     extractor_opts = extractor_opts(opts)
 
