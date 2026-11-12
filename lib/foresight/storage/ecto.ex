@@ -141,15 +141,7 @@ defmodule Foresight.Storage.Ecto do
              with {:ok, prepared_memory_units} <-
                     prepare_memory_unit_attrs(ctx.bank, extracted_items, embedder, profile),
                   {:ok, entity_plan} <-
-                    prepare_entity_plan(
-                      ctx,
-                      repo,
-                      opts,
-                      extracted_items,
-                      embedder,
-                      profile,
-                      repo_opts
-                    ) do
+                    prepare_entity_plan(opts, extracted_items, embedder, profile) do
                {:ok, prepared_memory_units, entity_plan}
              end
            end) do
@@ -191,11 +183,19 @@ defmodule Foresight.Storage.Ecto do
                      insert_prepared_memory_units(repo, prepared_memory_units, repo_opts)
                    end)
                    |> Multi.run(:entities, fn repo, %{memory_units: inserted} ->
+                     # Build the resolver snapshot here, after the advisory lock step
+                     # and on every deadlock retry, so it sees entities committed by a
+                     # concurrent retain that finished while this batch was extracting
+                     # and embedding. Only database reads happen here; the entity specs
+                     # and name embeddings were computed with no connection held.
+                     res_ctx =
+                       build_resolution_context(repo, ctx.bank, embedder, profile, repo_opts)
+
                      materialize_entities(
                        repo,
                        ctx.bank,
                        Enum.zip(inserted, entity_plan.specs),
-                       entity_plan.context,
+                       res_ctx,
                        entity_plan.name_embeddings,
                        repo_opts
                      )
@@ -4635,22 +4635,17 @@ defmodule Foresight.Storage.Ecto do
         item_entity_specs(item, extractor, extractor_opts)
       end)
 
-    {context, _ms} =
-      with_tenant_scope(ctx, repo, opts, fn ->
-        timed_ms(fn ->
-          build_resolution_context(repo, ctx.bank, embedder, profile, repo_opts)
-        end)
-      end)
-
     names =
       specs
       |> Enum.flat_map(fn item_specs -> Enum.map(item_specs, & &1.name) end)
       |> Enum.uniq()
 
     name_embeddings =
-      if context.semantic?, do: embed_entity_names(names, embedder, profile), else: %{}
+      if semantic_resolution?(embedder, profile),
+        do: embed_entity_names(names, embedder, profile),
+        else: %{}
 
-    {:ok, %{specs: specs, context: context, name_embeddings: name_embeddings}}
+    {:ok, %{specs: specs, name_embeddings: name_embeddings}}
   end
 
   defp embed_entity_names(names, embedder, profile) do
@@ -5248,9 +5243,10 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
-  # `res_ctx` (the resolver's batch-start snapshot) and `name_embeddings` are
-  # computed before the retain transaction so this function performs database
-  # writes only: no entity extraction and no embedder calls.
+  # `res_ctx` (the resolver's batch-start snapshot) is built inside the retain
+  # transaction, immediately after the advisory lock step, and `name_embeddings`
+  # is computed before the transaction. This function therefore performs database
+  # reads and writes only: no entity extraction and no embedder calls.
   defp materialize_entities(
          repo,
          bank_id,
@@ -5287,6 +5283,8 @@ defmodule Foresight.Storage.Ecto do
   # entity set (frozen so same-batch creations are not fuzzy candidates), the
   # co-occurrence index as it stood before this retain, and the semantic-recall
   # config (off unless explicitly enabled AND an embedder + profile are present).
+  # Built inside the write transaction so it includes entities committed by a
+  # concurrent retain after this batch's model work began.
   defp build_resolution_context(repo, bank_id, embedder, profile, repo_opts) do
     bank_entities = load_bank_entities(repo, bank_id, repo_opts)
 
@@ -5295,11 +5293,14 @@ defmodule Foresight.Storage.Ecto do
       prebatch_ids: MapSet.new(bank_entities, & &1.id),
       bank_entities: bank_entities,
       cooccurrence: build_cooccurrence_index(repo, bank_id, repo_opts),
-      semantic?: semantic_recall_enabled?() and not is_nil(embedder) and is_map(profile),
+      semantic?: semantic_resolution?(embedder, profile),
       embedder: embedder,
       profile: profile
     }
   end
+
+  defp semantic_resolution?(embedder, profile),
+    do: semantic_recall_enabled?() and not is_nil(embedder) and is_map(profile)
 
   # Resolve each mention to an entity id, faithful to Hindsight's entity_resolver:
   #
