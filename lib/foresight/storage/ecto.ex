@@ -5705,68 +5705,78 @@ defmodule Foresight.Storage.Ecto do
   defp add_cooccurrence(acc, id, name),
     do: Map.update(acc, id, MapSet.new([name]), &MapSet.put(&1, name))
 
+  # One statement per unit. These writes run inside the tenant write
+  # transaction, whose connection checkout is bounded by the pool timeout, so
+  # their cost must not grow with round trips: a row-at-a-time insert here
+  # was one query per entity.
+  defp link_memory_unit_entities(_repo, _memory_unit_id, [], _repo_opts), do: {:ok, 0}
+
   defp link_memory_unit_entities(repo, memory_unit_id, entity_ids, repo_opts) do
-    Enum.reduce_while(entity_ids, {:ok, []}, fn entity_id, {:ok, acc} ->
-      changeset =
-        MemoryUnitEntity.changeset(%MemoryUnitEntity{}, %{
-          memory_unit_id: memory_unit_id,
-          entity_id: entity_id
-        })
+    now = DateTime.utc_now()
 
-      case repo.insert(
-             changeset,
-             Keyword.merge(repo_opts,
-               on_conflict: :nothing,
-               conflict_target: [:memory_unit_id, :entity_id]
-             )
-           ) do
-        {:ok, link} ->
-          {:cont, {:ok, [link | acc]}}
+    rows =
+      entity_ids
+      |> Enum.uniq()
+      |> Enum.map(&%{memory_unit_id: memory_unit_id, entity_id: &1, inserted_at: now})
 
-        {:error, changeset} ->
-          {:halt, {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}}
-      end
-    end)
+    {count, _} =
+      repo.insert_all(
+        MemoryUnitEntity,
+        rows,
+        Keyword.merge(repo_opts,
+          on_conflict: :nothing,
+          conflict_target: [:memory_unit_id, :entity_id]
+        )
+      )
+
+    {:ok, count}
   end
 
-  defp upsert_entity_links(_repo, _bank_id, [], _repo_opts), do: {:ok, []}
-  defp upsert_entity_links(_repo, _bank_id, [_single], _repo_opts), do: {:ok, []}
+  # Rows per INSERT: 8 bound parameters each keeps a chunk well under
+  # Postgres's 65,535-parameter limit for any realistic unit.
+  @entity_link_chunk 1_000
 
+  defp upsert_entity_links(_repo, _bank_id, [], _repo_opts), do: {:ok, 0}
+  defp upsert_entity_links(_repo, _bank_id, [_single], _repo_opts), do: {:ok, 0}
+
+  # weight counts the units in which a pair co-occurs: Hindsight's
+  # `ON CONFLICT ... weight = weight + 1`, here as one bulk upsert per chunk
+  # instead of a SELECT and an INSERT/UPDATE per pair. A unit with n entities
+  # has n(n-1)/2 pairs, so the per-pair form was O(n^2) round trips inside the
+  # write transaction and could outlast the connection checkout. Pairs stay in
+  # canonical (sorted) order, so concurrent retains take row locks in the same
+  # order.
   defp upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
-    entity_ids
-    |> canonical_pairs()
-    |> Enum.reduce_while({:ok, []}, fn {source_id, target_id}, {:ok, acc} ->
-      link =
-        repo.get_by(
-          EntityLink,
-          [
-            bank_id: bank_id,
-            source_entity_id: source_id,
-            target_entity_id: target_id,
-            link_type: "co_occurrence"
-          ],
-          repo_opts
-        ) || %EntityLink{weight: 0}
+    now = DateTime.utc_now()
 
-      # weight counts the units in which the pair co-occurs (Hindsight's
-      # `ON CONFLICT ... weight = weight + 1`). The schema default of 1 on a fresh
-      # struct used to make a first co-occurrence start at 2.
-      attrs = %{
-        bank_id: bank_id,
-        source_entity_id: source_id,
-        target_entity_id: target_id,
-        link_type: "co_occurrence",
-        weight: link.weight + 1
-      }
+    opts =
+      Keyword.merge(repo_opts,
+        on_conflict: [inc: [weight: 1], set: [updated_at: now]],
+        conflict_target: [:bank_id, :source_entity_id, :target_entity_id, :link_type]
+      )
 
-      case link |> EntityLink.changeset(attrs) |> repo.insert_or_update(repo_opts) do
-        {:ok, saved} ->
-          {:cont, {:ok, [saved | acc]}}
+    count =
+      entity_ids
+      |> canonical_pairs()
+      |> Enum.map(fn {source_id, target_id} ->
+        %{
+          id: Ecto.UUID.generate(),
+          bank_id: bank_id,
+          source_entity_id: source_id,
+          target_entity_id: target_id,
+          link_type: "co_occurrence",
+          weight: 1,
+          inserted_at: now,
+          updated_at: now
+        }
+      end)
+      |> Enum.chunk_every(@entity_link_chunk)
+      |> Enum.reduce(0, fn chunk, acc ->
+        {written, _} = repo.insert_all(EntityLink, chunk, opts)
+        acc + written
+      end)
 
-        {:error, changeset} ->
-          {:halt, {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}}
-      end
-    end)
+    {:ok, count}
   end
 
   defp normalize_fact_type(nil), do: :experience
