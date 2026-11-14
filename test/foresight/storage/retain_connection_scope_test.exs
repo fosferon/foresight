@@ -342,53 +342,45 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
   @many_entities 60
 
   test "a many-entity unit writes its links in bounded queries inside the checkout" do
-    ctx = mode_c_ctx("retain-many-entities")
+    assert_bounded_many_entity_writes(mode_c_ctx("retain-many-entities"))
+  end
 
-    names =
-      for n <- 1..@many_entities, do: "Topic #{String.duplicate(<<?a + rem(n, 26)>>, 3)}#{n}"
+  # The same under a provisioned tenant schema: Mode C as a request resolver
+  # builds it, with both a role and a schema prefix, so the bulk inserts run
+  # with `prefix:` against the tenant's own copies of the conflict indexes.
+  test "a many-entity unit writes its links in bounded queries in a tenant schema" do
+    prefix = "t_retain_links_#{System.unique_integer([:positive])}"
+    role = "#{prefix}_writer"
+    provision_tenant_schema!(prefix, role)
+    on_exit(fn -> drop_tenant_schema!(prefix, role) end)
 
-    counts =
-      count_queries_by_source(fn ->
-        assert {:ok, result} =
-                 Foresight.retain(ctx, %{
-                   "async" => false,
-                   "items" => [
-                     %{
-                       "content" => "A dense brochure page",
-                       "context" => "doc",
-                       "entities" => names
-                     }
-                   ]
-                 })
+    for index <- ["entity_links_unique_idx", "memory_unit_entities_unique_idx"] do
+      assert %{num_rows: 1} =
+               SQL.query!(
+                 Foresight.Repo,
+                 "SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+                 [prefix, index]
+               ),
+             "#{index} missing from tenant schema #{prefix}"
+    end
 
-        assert result["success"] == true
-      end)
+    ctx = %Context{
+      tenant_id: prefix,
+      mode: :mode_c,
+      role_name: role,
+      prefix: prefix,
+      bank: "retain-many-entities-tenant"
+    }
 
-    pairs = div(@many_entities * (@many_entities - 1), 2)
+    assert_bounded_many_entity_writes(ctx)
 
-    # Writes: one bulk statement per 1,000 pairs (1,770 pairs: two) and one for
-    # the unit's entity rows, where the per-row form issued `pairs`
-    # INSERT/UPDATEs plus as many SELECTs, and n INSERTs. Reads of entity_links
-    # elsewhere in retain (the co-occurrence index) do not grow with the unit.
-    assert Map.get(counts, {"entity_links", :write}, 0) == div(pairs + 999, 1_000)
-    assert Map.get(counts, {"memory_unit_entities", :write}, 0) == 1
-    assert Map.get(counts, {"entity_links", :read}, 0) <= 4
-
-    assert link_weight_histogram(ctx) == %{1 => pairs}
-
-    # A later unit repeating three of the entities adds one to exactly their
-    # three pairs: Hindsight's ON CONFLICT ... weight = weight + 1.
-    [a, b, c | _] = names
-
-    assert {:ok, _} =
-             Foresight.retain(ctx, %{
-               "async" => false,
-               "items" => [
-                 %{"content" => "A follow-up note", "context" => "doc", "entities" => [a, b, c]}
-               ]
-             })
-
-    assert link_weight_histogram(ctx) == %{1 => pairs - 3, 2 => 3}
+    # The links landed in the tenant schema, not in public.
+    assert %{rows: [[0]]} =
+             SQL.query!(
+               Foresight.Repo,
+               "SELECT count(*) FROM public.entity_links WHERE bank_id = $1",
+               [ctx.bank]
+             )
   end
 
   test "entity resolution inside the write transaction sees a concurrent retain's entity" do
@@ -499,6 +491,54 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     end)
   end
 
+  defp assert_bounded_many_entity_writes(ctx) do
+    names =
+      for n <- 1..@many_entities, do: "Topic #{String.duplicate(<<?a + rem(n, 26)>>, 3)}#{n}"
+
+    counts =
+      count_queries_by_source(fn ->
+        assert {:ok, result} =
+                 Foresight.retain(ctx, %{
+                   "async" => false,
+                   "items" => [
+                     %{
+                       "content" => "A dense brochure page",
+                       "context" => "doc",
+                       "entities" => names
+                     }
+                   ]
+                 })
+
+        assert result["success"] == true
+      end)
+
+    pairs = div(@many_entities * (@many_entities - 1), 2)
+
+    # Writes: one bulk statement per 1,000 pairs (1,770 pairs: two) and one for
+    # the unit's entity rows, where the per-row form issued `pairs`
+    # INSERT/UPDATEs plus as many SELECTs, and n INSERTs. Reads of entity_links
+    # elsewhere in retain (the co-occurrence index) do not grow with the unit.
+    assert Map.get(counts, {"entity_links", :write}, 0) == div(pairs + 999, 1_000)
+    assert Map.get(counts, {"memory_unit_entities", :write}, 0) == 1
+    assert Map.get(counts, {"entity_links", :read}, 0) <= 4
+
+    assert link_weight_histogram(ctx) == %{1 => pairs}
+
+    # A later unit repeating three of the entities adds one to exactly their
+    # three pairs: Hindsight's ON CONFLICT ... weight = weight + 1.
+    [a, b, c | _] = names
+
+    assert {:ok, _} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{"content" => "A follow-up note", "context" => "doc", "entities" => [a, b, c]}
+               ]
+             })
+
+    assert link_weight_histogram(ctx) == %{1 => pairs - 3, 2 => 3}
+  end
+
   defp count_queries_by_source(fun) do
     owner = self()
     handler = "query-count-#{System.unique_integer([:positive])}"
@@ -548,7 +588,8 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
           where: l.bank_id == ^ctx.bank and l.link_type == "co_occurrence",
           group_by: l.weight,
           select: {l.weight, count(l.id)}
-        )
+        ),
+        prefix: ctx.prefix
       )
     end)
     |> case do
@@ -556,6 +597,39 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
       rows when is_list(rows) -> rows
     end
     |> Map.new()
+  end
+
+  defp provision_tenant_schema!(prefix, role) do
+    assert {:ok, _} =
+             Foresight.Tenancy.SchemaProvisioner.provision(prefix,
+               repo: Foresight.Repo,
+               tenant_id: prefix
+             )
+
+    SQL.query!(Foresight.Repo, ~s|DROP ROLE IF EXISTS "#{role}"|, [])
+    SQL.query!(Foresight.Repo, ~s|CREATE ROLE "#{role}" NOINHERIT|, [])
+    SQL.query!(Foresight.Repo, ~s|GRANT "#{role}" TO CURRENT_USER|, [])
+    SQL.query!(Foresight.Repo, ~s|GRANT USAGE ON SCHEMA "#{prefix}" TO "#{role}"|, [])
+
+    SQL.query!(
+      Foresight.Repo,
+      ~s|GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "#{prefix}" TO "#{role}"|,
+      []
+    )
+
+    SQL.query!(
+      Foresight.Repo,
+      ~s|GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "#{prefix}" TO "#{role}"|,
+      []
+    )
+  end
+
+  defp drop_tenant_schema!(prefix, role) do
+    _ =
+      Foresight.Tenancy.SchemaProvisioner.drop(prefix, repo: Foresight.Repo, tenant_id: prefix)
+
+    SQL.query!(Foresight.Repo, ~s|DROP SCHEMA IF EXISTS "#{prefix}" CASCADE|, [])
+    SQL.query!(Foresight.Repo, ~s|DROP ROLE IF EXISTS "#{role}"|, [])
   end
 
   defp probe_profile do
