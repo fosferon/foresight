@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] — 2026-11-14
+
+### Fixed
+
+- Retain writes each memory unit's entity co-occurrence links with one bulk
+  upsert per 1,000 pairs instead of a read and a write per pair. A unit's link
+  count grows with the square of its entity count, and these writes run inside
+  the tenant write transaction, so a large converted document could outlast the
+  connection checkout. Link weights still count the units in which a pair
+  co-occurs.
+- A unit's entity mentions are written with one insert instead of one per
+  entity.
+
 ## [0.4.1] — 2026-11-11
 
 ### Fixed
