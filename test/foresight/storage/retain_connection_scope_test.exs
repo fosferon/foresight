@@ -334,6 +334,63 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     refute_received {:embedder_checked_out, _text, true}
   end
 
+  # A unit's co-occurrence links are every pair of its entities, n(n-1)/2 of
+  # them, all written inside the tenant write transaction. Written a pair at a
+  # time (a SELECT and an INSERT/UPDATE each), a large unit outlasted the
+  # connection checkout; they are now one bulk upsert. The repo timeout here is
+  # 1s, standing in for the pool's checkout timeout.
+  @many_entities 60
+
+  test "a many-entity unit writes its links in bounded queries inside the checkout" do
+    ctx = mode_c_ctx("retain-many-entities")
+
+    names =
+      for n <- 1..@many_entities, do: "Topic #{String.duplicate(<<?a + rem(n, 26)>>, 3)}#{n}"
+
+    counts =
+      count_queries_by_source(fn ->
+        assert {:ok, result} =
+                 Foresight.retain(ctx, %{
+                   "async" => false,
+                   "items" => [
+                     %{
+                       "content" => "A dense brochure page",
+                       "context" => "doc",
+                       "entities" => names
+                     }
+                   ]
+                 })
+
+        assert result["success"] == true
+      end)
+
+    pairs = div(@many_entities * (@many_entities - 1), 2)
+
+    # Writes: one bulk statement per 1,000 pairs (1,770 pairs: two) and one for
+    # the unit's entity rows, where the per-row form issued `pairs`
+    # INSERT/UPDATEs plus as many SELECTs, and n INSERTs. Reads of entity_links
+    # elsewhere in retain (the co-occurrence index) do not grow with the unit.
+    assert Map.get(counts, {"entity_links", :write}, 0) == div(pairs + 999, 1_000)
+    assert Map.get(counts, {"memory_unit_entities", :write}, 0) == 1
+    assert Map.get(counts, {"entity_links", :read}, 0) <= 4
+
+    assert link_weight_histogram(ctx) == %{1 => pairs}
+
+    # A later unit repeating three of the entities adds one to exactly their
+    # three pairs: Hindsight's ON CONFLICT ... weight = weight + 1.
+    [a, b, c | _] = names
+
+    assert {:ok, _} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{"content" => "A follow-up note", "context" => "doc", "entities" => [a, b, c]}
+               ]
+             })
+
+    assert link_weight_histogram(ctx) == %{1 => pairs - 3, 2 => 3}
+  end
+
   test "entity resolution inside the write transaction sees a concurrent retain's entity" do
     Application.put_env(:foresight, :entity_semantic_recall, true)
 
@@ -440,6 +497,65 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
       Foresight.Repo.insert!(%Bank{id: ctx.bank, name: ctx.bank, mission: ""})
       Foresight.Repo.insert_all(MemoryUnit, rows)
     end)
+  end
+
+  defp count_queries_by_source(fun) do
+    owner = self()
+    handler = "query-count-#{System.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:foresight, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          send(owner, {:query_source, {metadata[:source], statement_kind(metadata[:query])}})
+        end,
+        nil
+      )
+
+    try do
+      fun.()
+    after
+      :telemetry.detach(handler)
+    end
+
+    drain_query_sources(%{})
+  end
+
+  defp statement_kind(sql) when is_binary(sql) do
+    if sql
+       |> String.trim_leading()
+       |> String.upcase()
+       |> String.starts_with?(["INSERT", "UPDATE", "DELETE"]),
+       do: :write,
+       else: :read
+  end
+
+  defp statement_kind(_), do: :read
+
+  defp drain_query_sources(acc) do
+    receive do
+      {:query_source, source} -> drain_query_sources(Map.update(acc, source, 1, &(&1 + 1)))
+    after
+      0 -> acc
+    end
+  end
+
+  defp link_weight_histogram(ctx) do
+    Foresight.Tenancy.with_tenant_role(ctx, fn ->
+      Foresight.Repo.all(
+        from(l in "entity_links",
+          where: l.bank_id == ^ctx.bank and l.link_type == "co_occurrence",
+          group_by: l.weight,
+          select: {l.weight, count(l.id)}
+        )
+      )
+    end)
+    |> case do
+      {:ok, rows} -> rows
+      rows when is_list(rows) -> rows
+    end
+    |> Map.new()
   end
 
   defp probe_profile do
