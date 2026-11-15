@@ -5128,6 +5128,11 @@ defmodule Foresight.Storage.Ecto do
     :ok
   end
 
+  # Pairs per entity-link statement. On insert, 8 bound parameters a row keeps a
+  # chunk well under Postgres's 65,535-parameter limit; on retract, a chunk is
+  # three array parameters. Either way the chunk also bounds the heap.
+  @entity_link_chunk 1_000
+
   # Scoped inverse of materialize_entities/8 for memory units that are about to be
   # deleted: undo their mention counts and co-occurrence weights, drop the links that
   # fall to zero, and prune the entities no surviving unit mentions. Entities the
@@ -5169,19 +5174,14 @@ defmodule Foresight.Storage.Ecto do
 
       # Each unit bumped the weight of every pair of its entities by one
       # (upsert_entity_links/4); take those bumps back and drop exhausted links.
+      # The pairs are streamed a chunk at a time, as on the write side, so
+      # neither the heap nor the number of statements grows with the square of
+      # a unit's entity count.
       links
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Enum.flat_map(fn {_unit_id, ids} -> canonical_pairs(ids) end)
-      |> Enum.frequencies()
-      |> Enum.each(fn {{source_id, target_id}, weight} ->
-        from(link in EntityLink,
-          where:
-            link.bank_id == ^bank_id and link.source_entity_id == ^source_id and
-              link.target_entity_id == ^target_id and link.link_type == "co_occurrence",
-          update: [set: [weight: fragment("? - ?", link.weight, ^weight)]]
-        )
-        |> repo.update_all([], repo_opts)
-      end)
+      |> Stream.flat_map(fn {_unit_id, ids} -> canonical_pair_stream(ids) end)
+      |> Stream.chunk_every(@entity_link_chunk)
+      |> Enum.each(&decrement_entity_links(repo, bank_id, &1, repo_opts))
 
       repo.delete_all(
         from(link in EntityLink, where: link.bank_id == ^bank_id and link.weight <= 0),
@@ -5732,12 +5732,10 @@ defmodule Foresight.Storage.Ecto do
     {:ok, count}
   end
 
-  # Rows per INSERT: 8 bound parameters each keeps a chunk well under
-  # Postgres's 65,535-parameter limit for any realistic unit.
-  @entity_link_chunk 1_000
-
-  defp upsert_entity_links(_repo, _bank_id, [], _repo_opts), do: {:ok, 0}
-  defp upsert_entity_links(_repo, _bank_id, [_single], _repo_opts), do: {:ok, 0}
+  @doc false
+  # Public for unit testing: the chunked write is checked against a probe repo.
+  def upsert_entity_links(_repo, _bank_id, [], _repo_opts), do: {:ok, 0}
+  def upsert_entity_links(_repo, _bank_id, [_single], _repo_opts), do: {:ok, 0}
 
   # weight counts the units in which a pair co-occurs: Hindsight's
   # `ON CONFLICT ... weight = weight + 1`, here as one bulk upsert per chunk
@@ -5748,7 +5746,7 @@ defmodule Foresight.Storage.Ecto do
   # order. The rows are produced lazily, a chunk at a time: the chunk bounds the
   # statement, and the stream bounds the heap, which would otherwise hold every
   # pair's row (about 120 MB at n = 1,000) for the length of the transaction.
-  defp upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
+  def upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
     now = DateTime.utc_now()
 
     opts =
@@ -5779,6 +5777,44 @@ defmodule Foresight.Storage.Ecto do
       end)
 
     {:ok, count}
+  end
+
+  # One UPDATE for a chunk of pairs. A pair can repeat within a chunk when
+  # several deleted units share it, and UPDATE ... FROM applies only one
+  # matching row per target, so repeats are summed first. The links are locked
+  # in canonical pair order before they are updated, the order retain takes
+  # them in.
+  defp decrement_entity_links(repo, bank_id, pairs, repo_opts) do
+    {sources, targets, deltas} =
+      pairs
+      |> Enum.frequencies()
+      |> Enum.sort()
+      |> Enum.reduce({[], [], []}, fn {{source_id, target_id}, delta}, {s, t, d} ->
+        {[source_id | s], [target_id | t], [delta | d]}
+      end)
+
+    locked =
+      from(link in EntityLink,
+        join:
+          pair in fragment(
+            "SELECT * FROM unnest(?, ?, ?::integer[]) AS p(source_id, target_id, delta)",
+            type(^Enum.reverse(sources), {:array, Ecto.UUID}),
+            type(^Enum.reverse(targets), {:array, Ecto.UUID}),
+            ^Enum.reverse(deltas)
+          ),
+        on: link.source_entity_id == pair.source_id and link.target_entity_id == pair.target_id,
+        where: link.bank_id == ^bank_id and link.link_type == "co_occurrence",
+        order_by: [pair.source_id, pair.target_id],
+        lock: fragment("FOR UPDATE OF ?", link),
+        select: %{id: link.id, delta: pair.delta}
+      )
+
+    from(link in EntityLink,
+      join: pair in subquery(locked),
+      on: link.id == pair.id,
+      update: [set: [weight: fragment("? - ?", link.weight, pair.delta)]]
+    )
+    |> repo.update_all([], repo_opts)
   end
 
   defp normalize_fact_type(nil), do: :experience
@@ -16133,8 +16169,6 @@ defmodule Foresight.Storage.Ecto do
         if query_timestamp, do: Float.round(base, 6), else: Float.round(base * 0.9, 6)
     end
   end
-
-  defp canonical_pairs(entity_ids), do: entity_ids |> canonical_pair_stream() |> Enum.to_list()
 
   @doc false
   # Public for unit testing. Every unordered pair of distinct ids as
