@@ -5745,7 +5745,9 @@ defmodule Foresight.Storage.Ecto do
   # has n(n-1)/2 pairs, so the per-pair form was O(n^2) round trips inside the
   # write transaction and could outlast the connection checkout. Pairs stay in
   # canonical (sorted) order, so concurrent retains take row locks in the same
-  # order.
+  # order. The rows are produced lazily, a chunk at a time: the chunk bounds the
+  # statement, and the stream bounds the heap, which would otherwise hold every
+  # pair's row (about 120 MB at n = 1,000) for the length of the transaction.
   defp upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
     now = DateTime.utc_now()
 
@@ -5757,8 +5759,8 @@ defmodule Foresight.Storage.Ecto do
 
     count =
       entity_ids
-      |> canonical_pairs()
-      |> Enum.map(fn {source_id, target_id} ->
+      |> canonical_pair_stream()
+      |> Stream.map(fn {source_id, target_id} ->
         %{
           id: Ecto.UUID.generate(),
           bank_id: bank_id,
@@ -5770,7 +5772,7 @@ defmodule Foresight.Storage.Ecto do
           updated_at: now
         }
       end)
-      |> Enum.chunk_every(@entity_link_chunk)
+      |> Stream.chunk_every(@entity_link_chunk)
       |> Enum.reduce(0, fn chunk, acc ->
         {written, _} = repo.insert_all(EntityLink, chunk, opts)
         acc + written
@@ -16132,16 +16134,24 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
-  defp canonical_pairs(entity_ids) do
+  defp canonical_pairs(entity_ids), do: entity_ids |> canonical_pair_stream() |> Enum.to_list()
+
+  @doc false
+  # Public for unit testing. Every unordered pair of distinct ids as
+  # `{lower, higher}`, in sorted order by lower id and then by higher id, made
+  # lazily: only the sorted unique ids are held, never the n(n-1)/2 pairs. Each
+  # step of the outer stream is the tail of the sorted list after one id, so
+  # pairing that id with its tail yields exactly the ids greater than it.
+  def canonical_pair_stream(entity_ids) do
     entity_ids
     |> Enum.uniq()
     |> Enum.sort()
-    |> then(fn ids ->
-      for source <- ids,
-          target <- ids,
-          source < target do
-        {source, target}
-      end
+    |> Stream.unfold(fn
+      [] -> nil
+      [source | greater] -> {{source, greater}, greater}
+    end)
+    |> Stream.flat_map(fn {source, greater} ->
+      Stream.map(greater, &{source, &1})
     end)
   end
 
