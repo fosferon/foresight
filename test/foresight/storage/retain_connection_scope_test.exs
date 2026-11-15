@@ -17,6 +17,7 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
   alias Foresight.Schemas.Document
   alias Foresight.Schemas.Entity
   alias Foresight.Schemas.MemoryUnit
+  alias Foresight.Schemas.MemoryUnitEntity
   alias Foresight.TestSupport.PostgresHarness
 
   @moduletag :tier2
@@ -381,6 +382,85 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
                "SELECT count(*) FROM public.entity_links WHERE bank_id = $1",
                [ctx.bank]
              )
+  end
+
+  # A unit's mentions are one insert_all with ON CONFLICT DO NOTHING on
+  # (memory_unit_id, entity_id). A unit that names the same entity more than
+  # once gets one mention row for it, and repeating that insert adds nothing.
+  # Identical names are already collapsed when the item's entity specs are
+  # read, so the repeats here differ in case: they survive as separate specs
+  # and resolve to the same entity, reaching the mention insert as repeated ids.
+  # Link weights for pairs repeated across units are pinned by the many-entity
+  # tests above.
+  test "a unit naming an entity more than once records one mention per entity" do
+    ctx = mode_c_ctx("retain-repeated-mentions")
+
+    assert {:ok, %{"success" => true}} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "Ada wrote to Babbage, and Ada wrote again",
+                   "context" => "letters",
+                   "entities" => ["Ada", "Babbage", "ada", "BABBAGE", "ADA"]
+                 }
+               ]
+             })
+
+    {units, mentions, link_weights} =
+      Foresight.Tenancy.with_tenant_role(ctx, fn ->
+        {
+          Foresight.Repo.all(from(u in MemoryUnit, where: u.bank_id == ^ctx.bank)),
+          Foresight.Repo.all(
+            from(m in MemoryUnitEntity,
+              join: e in Entity,
+              on: e.id == m.entity_id,
+              where: e.bank_id == ^ctx.bank,
+              select: {m.memory_unit_id, m.entity_id}
+            )
+          ),
+          Foresight.Repo.all(
+            from(l in "entity_links",
+              where: l.bank_id == ^ctx.bank and l.link_type == "co_occurrence",
+              select: l.weight
+            )
+          )
+        }
+      end)
+
+    assert [unit] = units
+    assert length(mentions) == 2
+    assert Enum.uniq(mentions) == mentions
+    assert Enum.all?(mentions, fn {unit_id, _} -> unit_id == unit.id end)
+
+    # One distinct pair, counted once for the unit however often it repeats.
+    assert link_weights == [1]
+
+    # The unit's insert run again: every row conflicts, so nothing is added.
+    now = DateTime.utc_now()
+
+    rows =
+      Enum.map(mentions, fn {unit_id, entity_id} ->
+        %{memory_unit_id: unit_id, entity_id: entity_id, inserted_at: now}
+      end)
+
+    {inserted, after_rerun} =
+      Foresight.Tenancy.with_tenant_role(ctx, fn ->
+        {inserted, _} =
+          Foresight.Repo.insert_all(MemoryUnitEntity, rows,
+            on_conflict: :nothing,
+            conflict_target: [:memory_unit_id, :entity_id]
+          )
+
+        {inserted,
+         Foresight.Repo.aggregate(
+           from(m in MemoryUnitEntity, where: m.memory_unit_id == ^unit.id),
+           :count
+         )}
+      end)
+
+    assert inserted == 0
+    assert after_rerun == 2
   end
 
   test "entity resolution inside the write transaction sees a concurrent retain's entity" do
