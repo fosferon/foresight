@@ -382,6 +382,159 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
                "SELECT count(*) FROM public.entity_links WHERE bank_id = $1",
                [ctx.bank]
              )
+
+    # Deleting the dense unit decrements the tenant's own links: the bulk
+    # decrement, its locking subquery included, runs under the same prefix.
+    [dense_id] = unit_ids_with_content(ctx, "A dense brochure page")
+    assert {:ok, _} = Foresight.delete_memory(ctx, ctx.bank, dense_id)
+    assert link_weight_histogram(ctx) == %{1 => 3}
+  end
+
+  # Deleting a unit takes back the weight it added to each of its pairs and
+  # drops the links that reach zero. The decrements are one UPDATE per 1,000
+  # pairs, where they were one per pair: 1,770 statements for this unit.
+  test "deleting a many-entity unit decrements its links in bounded queries" do
+    ctx = mode_c_ctx("delete-many-entities")
+    names = many_entity_names()
+    [a, b, c | _] = names
+
+    assert {:ok, %{"success" => true}} =
+             retain_one(ctx, %{"content" => "A dense brochure page", "entities" => names})
+
+    assert {:ok, %{"success" => true}} =
+             retain_one(ctx, %{"content" => "A follow-up note", "entities" => [a, b, c]})
+
+    pairs = div(@many_entities * (@many_entities - 1), 2)
+    assert link_weight_histogram(ctx) == %{1 => pairs - 3, 2 => 3}
+
+    [dense_id] = unit_ids_with_content(ctx, "A dense brochure page")
+
+    counts =
+      count_queries_by_source(fn ->
+        assert {:ok, _} = Foresight.delete_memory(ctx, ctx.bank, dense_id)
+      end)
+
+    # Two decrement statements for 1,770 pairs, then one delete of the links at
+    # zero.
+    assert Map.get(counts, {"entity_links", :write}, 0) == div(pairs + 999, 1_000) + 1
+
+    # Only the follow-up's three pairs survive, back at weight 1.
+    assert link_weight_histogram(ctx) == %{1 => 3}
+  end
+
+  # A pair shared by several deleted units is decremented once per unit, even
+  # when its repeats land in the same statement. A unit outside the document
+  # keeps the entities alive: once no unit mentions an entity, its links go by
+  # cascade whatever their weight.
+  test "deleting a document takes back a shared pair once per unit" do
+    ctx = mode_c_ctx("delete-shared-pairs")
+
+    assert {:ok, %{"success" => true}} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "Ada met Babbage and Lovelace",
+                   "context" => "letters",
+                   "document_id" => "letters-1",
+                   "entities" => ["Ada", "Babbage", "Lovelace"]
+                 },
+                 %{
+                   "content" => "Ada wrote to Babbage",
+                   "context" => "letters",
+                   "document_id" => "letters-1",
+                   "entities" => ["Ada", "Babbage"]
+                 }
+               ]
+             })
+
+    assert {:ok, %{"success" => true}} =
+             retain_one(ctx, %{
+               "content" => "Ada, Babbage and Lovelace again",
+               "entities" => ["Ada", "Babbage", "Lovelace"]
+             })
+
+    # Ada-Babbage is in all three units; the other two pairs in two.
+    assert link_weight_histogram(ctx) == %{2 => 2, 3 => 1}
+
+    assert {:ok, _} = Foresight.delete_document(ctx, ctx.bank, "letters-1")
+
+    assert link_weight_histogram(ctx) == %{1 => 3}
+  end
+
+  # The link upsert runs inside the retain transaction, so a failure in a later
+  # chunk takes the whole retain back with it: the unit, its entities, its
+  # mentions and the links of the chunk that did succeed. A statement trigger
+  # stands in for the failure, raising on the second link statement of the
+  # transaction.
+  test "a link chunk that fails after the first rolls back the whole retain" do
+    ctx = mode_c_ctx("retain-link-chunk-failure")
+
+    SQL.query!(Foresight.Repo, """
+    CREATE OR REPLACE FUNCTION public.fail_second_entity_link_statement() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    DECLARE
+      seen integer := coalesce(nullif(current_setting('foresight_test.link_statements', true), ''), '0')::integer + 1;
+    BEGIN
+      PERFORM set_config('foresight_test.link_statements', seen::text, true);
+      IF seen = 2 THEN
+        RAISE EXCEPTION 'entity link chunk 2 failed';
+      END IF;
+      RETURN NULL;
+    END
+    $$
+    """)
+
+    SQL.query!(Foresight.Repo, """
+    CREATE TRIGGER fail_second_entity_link_statement
+    AFTER INSERT ON public.entity_links
+    FOR EACH STATEMENT EXECUTE FUNCTION public.fail_second_entity_link_statement()
+    """)
+
+    on_exit(fn ->
+      SQL.query!(
+        Foresight.Repo,
+        "DROP TRIGGER IF EXISTS fail_second_entity_link_statement ON public.entity_links",
+        []
+      )
+
+      SQL.query!(
+        Foresight.Repo,
+        "DROP FUNCTION IF EXISTS public.fail_second_entity_link_statement()",
+        []
+      )
+    end)
+
+    result =
+      try do
+        retain_one(ctx, %{"content" => "A dense brochure page", "entities" => many_entity_names()})
+      rescue
+        error in Postgrex.Error -> {:raised, error}
+      end
+
+    refute match?({:ok, %{"success" => true}}, result)
+    assert inspect(result) =~ "entity link chunk 2 failed"
+
+    for table <- ["memory_units", "entities", "entity_links"] do
+      assert %{rows: [[0]]} =
+               SQL.query!(
+                 Foresight.Repo,
+                 "SELECT count(*) FROM public.#{table} WHERE bank_id = $1",
+                 [ctx.bank]
+               ),
+             "#{table} kept rows from the failed retain"
+    end
+
+    assert %{rows: [[0]]} =
+             SQL.query!(
+               Foresight.Repo,
+               """
+               SELECT count(*) FROM public.memory_unit_entities m
+               JOIN public.memory_units u ON u.id = m.memory_unit_id
+               WHERE u.bank_id = $1
+               """,
+               [ctx.bank]
+             )
   end
 
   # A unit's mentions are one insert_all with ON CONFLICT DO NOTHING on
@@ -391,7 +544,8 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
   # read, so the repeats here differ in case: they survive as separate specs
   # and resolve to the same entity, reaching the mention insert as repeated ids.
   # Link weights for pairs repeated across units are pinned by the many-entity
-  # tests above.
+  # tests above. This pins the outcome, not the mechanism: the Elixir-side uniq
+  # and the conflict target each give one row per entity on their own.
   test "a unit naming an entity more than once records one mention per entity" do
     ctx = mode_c_ctx("retain-repeated-mentions")
 
@@ -571,9 +725,28 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     end)
   end
 
+  defp many_entity_names do
+    for n <- 1..@many_entities, do: "Topic #{String.duplicate(<<?a + rem(n, 26)>>, 3)}#{n}"
+  end
+
+  defp retain_one(ctx, item) do
+    Foresight.retain(ctx, %{"async" => false, "items" => [Map.put(item, "context", "doc")]})
+  end
+
+  defp unit_ids_with_content(ctx, content) do
+    Foresight.Tenancy.with_tenant_role(ctx, fn ->
+      Foresight.Repo.all(
+        from(u in MemoryUnit,
+          where: u.bank_id == ^ctx.bank and u.content == ^content,
+          select: u.id
+        ),
+        prefix: ctx.prefix
+      )
+    end)
+  end
+
   defp assert_bounded_many_entity_writes(ctx) do
-    names =
-      for n <- 1..@many_entities, do: "Topic #{String.duplicate(<<?a + rem(n, 26)>>, 3)}#{n}"
+    names = many_entity_names()
 
     counts =
       count_queries_by_source(fn ->
