@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] — 2026-11-15
+
+### Fixed
+
+- The entity-link upsert streams its rows, so peak memory is one chunk rather
+  than every pair. Each statement was already bounded to 1,000 rows, but all of
+  a unit's n(n-1)/2 link rows were built first and held for the length of the
+  tenant write transaction: about 120 MB for a unit with 1,000 entities. Link
+  weights are unchanged.
+- Deleting memory units, directly, by deleting or replacing a document, or by
+  clearing observations, takes back their entity co-occurrence weights with one
+  statement per 1,000 pairs instead of one per pair, streaming the pairs as the
+  upsert does. A unit with 1,000 entities issued about 500,000 updates inside
+  the delete transaction. Links are still removed when their weight reaches
+  zero.
+- A retain batch or deletion that covers several memory units takes its
+  entity-link row locks in one canonical pair order for the whole batch, rather
+  than restarting for each unit. Two such transactions over overlapping units
+  could previously lock the same links in opposite orders and deadlock. A
+  retain now writes the batch's links once, after its entities, with each link
+  gaining the number of the batch's units it occurs in. Clearing observations
+  now retries on deadlock, as the other delete paths already did.
+
 ## [0.4.2] — 2026-11-14
 
 ### Fixed
