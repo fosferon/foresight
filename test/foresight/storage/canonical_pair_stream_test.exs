@@ -56,4 +56,44 @@ defmodule Foresight.Storage.CanonicalPairStreamTest do
            |> Stream.drop(19_999)
            |> Enum.take(2) == [{"00002", "00003"}, {"00002", "00004"}]
   end
+
+  describe "canonical_pair_counts/1" do
+    test "merges several units' pairs into one canonical sequence with unit counts" do
+      :rand.seed(:exsss, {3, 5, 8})
+      pool = for _ <- 1..40, do: Ecto.UUID.generate()
+
+      for units <- [1, 2, 5, 12] do
+        lists =
+          for _ <- 1..units do
+            unit = Enum.take_random(pool, Enum.random(0..25))
+            Enum.shuffle(unit ++ Enum.take(unit, 2))
+          end
+
+        counts = StorageEcto.canonical_pair_counts(lists) |> Enum.to_list()
+        pairs = Enum.map(counts, &elem(&1, 0))
+
+        expected =
+          lists
+          |> Enum.flat_map(&reference_pairs/1)
+          |> Enum.frequencies()
+          |> Enum.sort()
+
+        assert counts == expected
+        assert pairs == Enum.sort(pairs)
+        assert pairs == Enum.uniq(pairs)
+      end
+    end
+
+    test "is empty when no unit has two distinct ids" do
+      assert StorageEcto.canonical_pair_counts([]) |> Enum.to_list() == []
+      assert StorageEcto.canonical_pair_counts([[], ["a"], ["b", "b"]]) |> Enum.to_list() == []
+    end
+
+    test "is lazy across units: the first pairs come without building the rest" do
+      ids = Enum.map(1..20_000, &String.pad_leading(Integer.to_string(&1), 5, "0"))
+
+      assert StorageEcto.canonical_pair_counts([ids, ids]) |> Enum.take(2) ==
+               [{{"00001", "00002"}, 2}, {{"00001", "00003"}, 2}]
+    end
+  end
 end

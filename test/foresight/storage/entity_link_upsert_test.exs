@@ -1,8 +1,9 @@
 defmodule Foresight.Storage.EntityLinkUpsertTest do
   @moduledoc """
   Guards the consumer side of the entity-link upsert against a probe repo: the
-  rows reach the database a chunk at a time, in canonical pair order, and the
-  upsert never holds more than about one chunk of them. The pair generator's own
+  rows reach the database a chunk at a time, in canonical pair order across the
+  whole batch of units, and the upsert never holds more than about one chunk of
+  them. The pair generator's own
   laziness is pinned in CanonicalPairStreamTest; this pins that the upsert does
   not undo it by mapping or chunking eagerly.
   """
@@ -16,7 +17,8 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
 
     # Records each chunk's size, first pair and the caller's live heap (after a
     # full collection, so only data still referenced counts), and raises on the
-    # chunk number stored under :probe_fail_on, if any.
+    # chunk number stored under :probe_fail_on, if any. Every row's
+    # {source, target, weight} is kept under :probe_rows.
     def insert_all(EntityLink, rows, opts) do
       chunk = Process.get(:probe_chunks, 0) + 1
       Process.put(:probe_chunks, chunk)
@@ -24,6 +26,12 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
       :erlang.garbage_collect()
       {:memory, heap} = Process.info(self(), :memory)
       first = hd(rows)
+
+      Process.put(
+        :probe_rows,
+        Process.get(:probe_rows, []) ++
+          Enum.map(rows, &{&1.source_entity_id, &1.target_entity_id, &1.weight})
+      )
 
       send(
         self(),
@@ -40,6 +48,7 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
   setup do
     Process.delete(:probe_chunks)
     Process.delete(:probe_fail_on)
+    Process.delete(:probe_rows)
     :ok
   end
 
@@ -48,11 +57,16 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
   test "writes 1,000-row chunks in canonical order and returns the total" do
     # 60 entities: 1,770 pairs, so two chunks.
     assert {:ok, 1_770} =
-             StorageEcto.upsert_entity_links(ProbeRepo, "bank", Enum.shuffle(ids(60)), [])
+             StorageEcto.upsert_entity_links(ProbeRepo, "bank", [Enum.shuffle(ids(60))], [])
 
     assert_received {:chunk, 1, 1_000, {"00001", "00002"}, _heap, opts}
     assert opts[:conflict_target] == [:bank_id, :source_entity_id, :target_entity_id, :link_type]
-    assert [inc: [weight: 1], set: [updated_at: %DateTime{}]] = opts[:on_conflict]
+
+    # An existing link gains the row's weight: the number of the batch's units
+    # the pair occurs in.
+    assert %Ecto.Query{} = opts[:on_conflict]
+    assert inspect(opts[:on_conflict]) =~ "EXCLUDED.weight"
+    assert Enum.all?(Process.get(:probe_rows), fn {_, _, weight} -> weight == 1 end)
 
     # Source "00001" owns 59 pairs, "00002" 58, ...; sources up to "00020" own
     # 990, so the 1,001st pair is the 11th of source "00021".
@@ -70,7 +84,7 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
     Process.put(:probe_fail_on, 2)
 
     assert_raise RuntimeError, "chunk 2 failed", fn ->
-      StorageEcto.upsert_entity_links(ProbeRepo, "bank", ids(1_500), [])
+      StorageEcto.upsert_entity_links(ProbeRepo, "bank", [ids(1_500)], [])
     end
 
     assert_received {:chunk, 1, 1_000, _first, heap_1, _opts}
@@ -87,10 +101,41 @@ defmodule Foresight.Storage.EntityLinkUpsertTest do
     Process.put(:probe_fail_on, 1)
 
     assert_raise RuntimeError, "chunk 1 failed", fn ->
-      StorageEcto.upsert_entity_links(ProbeRepo, "bank", ids(60), [])
+      StorageEcto.upsert_entity_links(ProbeRepo, "bank", [ids(60)], [])
     end
 
     assert_received {:chunk, 1, 1_000, _, _, _}
     refute_received {:chunk, 2, _, _, _, _}
+  end
+
+  # A batch of several units writes one canonical sequence, not one per unit:
+  # every row sorts after the one before it across chunk boundaries, so the
+  # batch locks links in the same order as any other retain or retraction. A
+  # pair shared by k units is one row of weight k.
+  test "a batch of units writes one canonical sequence with per-pair unit counts" do
+    high = Enum.map(41..80, &String.pad_leading(Integer.to_string(&1), 5, "0"))
+    low = ids(40)
+    shared = ["00001", "00002", "00079", "00080"]
+
+    # 780 + 780 + 6 pairs, two of them (00001-00002 and 00079-00080) shared.
+    assert {:ok, written} =
+             StorageEcto.upsert_entity_links(ProbeRepo, "bank", [high, low, shared], [])
+
+    rows = Process.get(:probe_rows)
+    keys = Enum.map(rows, fn {source, target, _} -> {source, target} end)
+
+    assert written == length(rows)
+    assert keys == Enum.sort(keys)
+    assert keys == Enum.uniq(keys)
+    assert length(rows) == 780 + 780 + 6 - 2
+
+    weights = Map.new(rows, fn {source, target, weight} -> {{source, target}, weight} end)
+    assert weights[{"00001", "00002"}] == 2
+    assert weights[{"00079", "00080"}] == 2
+    assert weights[{"00001", "00079"}] == 1
+    assert weights[{"00041", "00042"}] == 1
+
+    assert_received {:chunk, 1, 1_000, {"00001", "00002"}, _, _}
+    assert_received {:chunk, 2, 564, _, _, _}
   end
 end
