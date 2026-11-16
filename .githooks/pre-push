@@ -4,6 +4,11 @@
 # Runs the public guard over every commit being pushed, not just the working tree:
 # a leak committed and later removed would otherwise still be published in history.
 set -euo pipefail
+# An inherited index or work-tree override would make `git worktree add` below
+# check each commit out through the caller's index (rewriting it) and leave the
+# new worktree's own index empty, so the guard would scan nothing. GIT_DIR stays:
+# it selects this repository, and is cleared for the guard further down.
+unset GIT_INDEX_FILE GIT_WORK_TREE
 top="$(git rev-parse --show-toplevel)"
 guard="$top/scripts/public_guard.sh"
 export PUBLIC_GUARD_EXTRA_FILE="${PUBLIC_GUARD_EXTRA_FILE:-$HOME/.config/fosferon/public-guard-extra.txt}"

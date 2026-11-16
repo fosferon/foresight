@@ -53,6 +53,8 @@ REQUIRE=''; EXTRA=''
 reset; add lib/a.ex 'defmodule A, do: nil'; XFILE="$work/missing.txt"    expect 1 "unreadable extras file fails"
 XFILE=''
 reset; add READINESS.md "x"; add DEVELOPMENT.md "y";                    expect 0 "READINESS and DEVELOPMENT are standard files"
+EXTRA="acmecorp"
+reset;                                                                  expect 1 "an empty file list is not a clean scan"
 EXTRA=""
 
 # pre-push hook: every pushed commit is scanned, not only the tip.
@@ -73,6 +75,14 @@ add lib/b.ex 'defmodule B, do: nil'; git commit -qm later
 echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse HEAD~2)" | \
   GIT_DIR="$(git rev-parse --absolute-git-dir)" PUBLIC_GUARD_EXTRA_FILE="$work/x.txt" bash scripts/pre-push origin >/dev/null 2>&1
 got=$?; [[ $got -eq 0 ]] || { echo "FAIL: hook with an inherited GIT_DIR rejects a clean range (exit $got)"; exit 1; }; echo "ok: hook ignores an inherited GIT_DIR"
+# An inherited GIT_INDEX_FILE must neither hide a leak (the per-commit worktree's index
+# left empty, so nothing is scanned) nor be rewritten by the hook's checkouts.
+echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $base" | \
+  GIT_DIR="$(git rev-parse --absolute-git-dir)" GIT_INDEX_FILE="$work/custom-index" \
+  PUBLIC_GUARD_EXTRA_FILE="$work/x.txt" bash scripts/pre-push origin >/dev/null 2>&1
+got=$?; [[ $got -eq 1 ]] || { echo "FAIL: hook with an inherited GIT_INDEX_FILE misses a leak (exit $got)"; exit 1; }
+[[ ! -e "$work/custom-index" ]] || { echo "FAIL: hook wrote through an inherited GIT_INDEX_FILE"; exit 1; }
+echo "ok: hook ignores an inherited GIT_INDEX_FILE"
 : > "$work/x.txt"   # readable but empty
 hookrun "$(git rev-parse HEAD~1)"; got=$?; [[ $got -eq 1 ]] || { echo "FAIL: hook runs without extras (exit $got)"; exit 1; }; echo "ok: hook requires extras"
 rm -f "$work/x.txt"

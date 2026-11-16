@@ -44,6 +44,10 @@ fi
 # NUL-delimited end to end: unusual file names are scanned, never skipped.
 list_files() { git ls-files -z | grep -zEv "$self" || true; }
 names=$(git -c core.quotePath=false ls-files | grep -Ev "$self" || true)
+# A scan of nothing is not a clean scan (an empty or foreign index would pass any leak).
+if [[ -z "$names" ]]; then
+  echo "public_guard: no tracked files to scan; refusing to report clean"; exit 1
+fi
 
 artefacts=$(echo "$names" | grep -E '(^|/)(CLAUDE\.md|AGENTS\.md|\.claude/|\.serena/|_bmad[^/]*/|\.planning/|\.cursor/|\.swarm/)' || true)
 papers=$(echo "$names" | grep -E '^[A-Z0-9_]+\.md$' | grep -Ev '^(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT|READINESS|DEVELOPMENT)\.md$' || true)
