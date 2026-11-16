@@ -5174,12 +5174,14 @@ defmodule Foresight.Storage.Ecto do
 
       # Each unit bumped the weight of every pair of its entities by one
       # (upsert_entity_links/4); take those bumps back and drop exhausted links.
-      # The pairs are streamed a chunk at a time, as on the write side, so
-      # neither the heap nor the number of statements grows with the square of
-      # a unit's entity count.
+      # The units' pairs are merged into one canonical sequence, each pair with
+      # the number of units it occurs in, and streamed a chunk at a time, as on
+      # the write side. The heap holds the ids and one chunk rather than every
+      # pair; statements drop from one per pair to one per 1,000 pairs.
       links
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Stream.flat_map(fn {_unit_id, ids} -> canonical_pair_stream(ids) end)
+      |> Map.values()
+      |> canonical_pair_counts()
       |> Stream.chunk_every(@entity_link_chunk)
       |> Enum.each(&decrement_entity_links(repo, bank_id, &1, repo_opts))
 
@@ -5344,16 +5346,22 @@ defmodule Foresight.Storage.Ecto do
                name_embeddings,
                repo_opts
              ),
-           {:ok, _} <- link_memory_unit_entities(repo, memory_unit.id, entity_ids, repo_opts),
-           {:ok, _} <- upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
+           {:ok, _} <- link_memory_unit_entities(repo, memory_unit.id, entity_ids, repo_opts) do
         {:cont, {:ok, [entity_ids | acc]}}
       else
         {:error, %Error{} = error} -> {:halt, {:error, error}}
       end
     end)
     |> case do
-      {:ok, results} -> {:ok, Enum.reverse(results)}
-      {:error, %Error{} = error} -> {:error, error}
+      # The batch's links are written once, after every unit's entities, so
+      # that the whole batch takes its link row locks in one canonical order.
+      # The resolver reads links only from the snapshot taken before this loop.
+      {:ok, results} ->
+        {:ok, _} = upsert_entity_links(repo, bank_id, results, repo_opts)
+        {:ok, Enum.reverse(results)}
+
+      {:error, %Error{} = error} ->
+        {:error, error}
     end
   end
 
@@ -5732,40 +5740,49 @@ defmodule Foresight.Storage.Ecto do
     {:ok, count}
   end
 
+  # weight counts the units in which a pair co-occurs: Hindsight's
+  # `ON CONFLICT ... weight = weight + 1` per unit. Here a retain batch's units
+  # (one entity-id list each) are merged into one canonical pair sequence, each
+  # pair carrying the number of the batch's units it occurs in, and written as
+  # one bulk upsert per 1,000 pairs that adds that number to an existing link.
+  # The per-pair form was a SELECT and an INSERT/UPDATE per pair, O(n^2) round
+  # trips inside the write transaction for a unit with n entities. One sequence
+  # for the whole batch means the batch takes its row locks in canonical order,
+  # as every other retain and the retraction in retract_unit_entities/4 do. A
+  # pair appears once in the sequence, so no statement touches a row twice. The
+  # rows are produced lazily: the chunk bounds the statement and the heap, which
+  # would otherwise hold every pair's row (about 120 MB at n = 1,000) for the
+  # length of the transaction.
   @doc false
   # Public for unit testing: the chunked write is checked against a probe repo.
-  def upsert_entity_links(_repo, _bank_id, [], _repo_opts), do: {:ok, 0}
-  def upsert_entity_links(_repo, _bank_id, [_single], _repo_opts), do: {:ok, 0}
-
-  # weight counts the units in which a pair co-occurs: Hindsight's
-  # `ON CONFLICT ... weight = weight + 1`, here as one bulk upsert per chunk
-  # instead of a SELECT and an INSERT/UPDATE per pair. A unit with n entities
-  # has n(n-1)/2 pairs, so the per-pair form was O(n^2) round trips inside the
-  # write transaction and could outlast the connection checkout. Pairs stay in
-  # canonical (sorted) order, so concurrent retains take row locks in the same
-  # order. The rows are produced lazily, a chunk at a time: the chunk bounds the
-  # statement, and the stream bounds the heap, which would otherwise hold every
-  # pair's row (about 120 MB at n = 1,000) for the length of the transaction.
-  def upsert_entity_links(repo, bank_id, entity_ids, repo_opts) do
+  def upsert_entity_links(repo, bank_id, entity_id_lists, repo_opts) do
     now = DateTime.utc_now()
 
     opts =
       Keyword.merge(repo_opts,
-        on_conflict: [inc: [weight: 1], set: [updated_at: now]],
+        on_conflict:
+          from(link in EntityLink,
+            update: [
+              set: [
+                weight: fragment("? + EXCLUDED.weight", link.weight),
+                updated_at: ^now
+              ]
+            ]
+          ),
         conflict_target: [:bank_id, :source_entity_id, :target_entity_id, :link_type]
       )
 
     count =
-      entity_ids
-      |> canonical_pair_stream()
-      |> Stream.map(fn {source_id, target_id} ->
+      entity_id_lists
+      |> canonical_pair_counts()
+      |> Stream.map(fn {{source_id, target_id}, units} ->
         %{
           id: Ecto.UUID.generate(),
           bank_id: bank_id,
           source_entity_id: source_id,
           target_entity_id: target_id,
           link_type: "co_occurrence",
-          weight: 1,
+          weight: units,
           inserted_at: now,
           updated_at: now
         }
@@ -5779,16 +5796,15 @@ defmodule Foresight.Storage.Ecto do
     {:ok, count}
   end
 
-  # One UPDATE for a chunk of pairs. A pair can repeat within a chunk when
-  # several deleted units share it, and UPDATE ... FROM applies only one
-  # matching row per target, so repeats are summed first. The links are locked
-  # in canonical pair order before they are updated, the order retain takes
-  # them in.
-  defp decrement_entity_links(repo, bank_id, pairs, repo_opts) do
+  # One UPDATE for a chunk of {pair, units} from canonical_pair_counts/1: the
+  # pairs are distinct, as UPDATE ... FROM applies only one matching row per
+  # link, and sorted. The links are locked in that canonical order before they
+  # are updated; chunks follow one another in the same order, so the whole
+  # retraction locks links in the order a retain batch writes them.
+  defp decrement_entity_links(repo, bank_id, pair_counts, repo_opts) do
     {sources, targets, deltas} =
-      pairs
-      |> Enum.frequencies()
-      |> Enum.sort()
+      pair_counts
+      |> Enum.reverse()
       |> Enum.reduce({[], [], []}, fn {{source_id, target_id}, delta}, {s, t, d} ->
         {[source_id | s], [target_id | t], [delta | d]}
       end)
@@ -5798,9 +5814,9 @@ defmodule Foresight.Storage.Ecto do
         join:
           pair in fragment(
             "SELECT * FROM unnest(?, ?, ?::integer[]) AS p(source_id, target_id, delta)",
-            type(^Enum.reverse(sources), {:array, Ecto.UUID}),
-            type(^Enum.reverse(targets), {:array, Ecto.UUID}),
-            ^Enum.reverse(deltas)
+            type(^sources, {:array, Ecto.UUID}),
+            type(^targets, {:array, Ecto.UUID}),
+            ^deltas
           ),
         on: link.source_entity_id == pair.source_id and link.target_entity_id == pair.target_id,
         where: link.bank_id == ^bank_id and link.link_type == "co_occurrence",
@@ -16173,20 +16189,79 @@ defmodule Foresight.Storage.Ecto do
   @doc false
   # Public for unit testing. Every unordered pair of distinct ids as
   # `{lower, higher}`, in sorted order by lower id and then by higher id, made
-  # lazily: only the sorted unique ids are held, never the n(n-1)/2 pairs. Each
-  # step of the outer stream is the tail of the sorted list after one id, so
-  # pairing that id with its tail yields exactly the ids greater than it.
+  # lazily: only the sorted unique ids are held, never the n(n-1)/2 pairs.
   def canonical_pair_stream(entity_ids) do
-    entity_ids
-    |> Enum.uniq()
-    |> Enum.sort()
-    |> Stream.unfold(fn
-      [] -> nil
-      [source | greater] -> {{source, greater}, greater}
-    end)
-    |> Stream.flat_map(fn {source, greater} ->
-      Stream.map(greater, &{source, &1})
-    end)
+    [entity_ids] |> canonical_pair_counts() |> Stream.map(&elem(&1, 0))
+  end
+
+  @doc false
+  # Public for unit testing. The pairs of several id lists (one per memory
+  # unit) merged into one sequence in canonical order, each distinct pair once
+  # with the number of lists it occurs in. Lazy: a k-way merge over one cursor
+  # per list, so it holds the sorted unique ids and one cursor per list, never
+  # the pairs.
+  def canonical_pair_counts(entity_id_lists) do
+    Stream.resource(
+      fn ->
+        entity_id_lists
+        |> Enum.with_index()
+        |> Enum.reduce(:gb_trees.empty(), fn {ids, index}, heap ->
+          push_pair_cursor(heap, pair_cursor(ids), index)
+        end)
+      end,
+      &next_pair_count/1,
+      fn _heap -> :ok end
+    )
+  end
+
+  # A cursor over one list's pairs is {source, targets, greater}: the current
+  # pair is {source, hd(targets)}, and `greater` holds every id above source,
+  # from which the next source and its targets are taken.
+  defp pair_cursor(entity_ids) do
+    case entity_ids |> Enum.uniq() |> Enum.sort() do
+      [source | [_ | _] = greater] -> {source, greater, greater}
+      _ -> nil
+    end
+  end
+
+  defp advance_pair_cursor({source, [_ | [_ | _] = targets], greater}),
+    do: {source, targets, greater}
+
+  defp advance_pair_cursor({_source, [_], [next | [_ | _] = greater]}),
+    do: {next, greater, greater}
+
+  defp advance_pair_cursor(_cursor), do: nil
+
+  defp push_pair_cursor(heap, nil, _index), do: heap
+
+  defp push_pair_cursor(heap, {source, [target | _], _} = cursor, index),
+    do: :gb_trees.insert({{source, target}, index}, cursor, heap)
+
+  defp next_pair_count(heap) do
+    if :gb_trees.is_empty(heap) do
+      {:halt, heap}
+    else
+      {{pair, index}, cursor, heap} = :gb_trees.take_smallest(heap)
+      heap = push_pair_cursor(heap, advance_pair_cursor(cursor), index)
+      {units, heap} = take_equal_pairs(heap, pair, 1)
+      {[{pair, units}], heap}
+    end
+  end
+
+  defp take_equal_pairs(heap, pair, units) do
+    if :gb_trees.is_empty(heap) do
+      {units, heap}
+    else
+      case :gb_trees.smallest(heap) do
+        {{^pair, index}, cursor} ->
+          {_key, _cursor, heap} = :gb_trees.take_smallest(heap)
+          heap = push_pair_cursor(heap, advance_pair_cursor(cursor), index)
+          take_equal_pairs(heap, pair, units + 1)
+
+        _ ->
+          {units, heap}
+      end
+    end
   end
 
   defp recall_score(memory_unit, query_embedding) do
