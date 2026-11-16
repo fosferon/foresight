@@ -25,7 +25,12 @@ while read -r _lref lsha _rref rsha; do
   for c in $commits; do
     wt=$(mktemp -d)
     git worktree add -q --detach -f "$wt" "$c"
-    if ! (cd "$wt" && bash "$guard") >"$wt.log" 2>&1; then
+    # Git exports GIT_DIR (and may export GIT_INDEX_FILE / GIT_WORK_TREE) to hooks,
+    # for one when pushing from a linked worktree. Inherited, they make the guard's
+    # `git ls-files` list the pushing checkout's index instead of this commit's
+    # tree, so it greps files the commit does not have. Clear them.
+    if ! (cd "$wt" && env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX \
+          -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY bash "$guard") >"$wt.log" 2>&1; then
       echo "pre-push: public guard failed on commit ${c:0:12}:"; sed 's/^/  /' "$wt.log"; status=1
     fi
     cleanup; wt=""

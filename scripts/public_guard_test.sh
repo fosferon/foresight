@@ -66,6 +66,13 @@ printf 'acmecorp\r\n' > "$work/x.txt"   # CRLF extras file must still load
 hookrun "$base"; got=$?; [[ $got -eq 1 ]] || { echo "FAIL: hook misses a leak in an intermediate commit (exit $got)"; exit 1; }; echo "ok: hook scans intermediate commits"
 hookrun deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; got=$?; [[ $got -eq 1 ]] || { echo "FAIL: hook skips a range whose remote sha is unknown (exit $got)"; exit 1; }; echo "ok: hook scans when the remote sha is unknown"
 hookrun "$(git rev-parse HEAD~1)"; got=$?; [[ $got -eq 0 ]] || { echo "FAIL: hook rejects a clean range (exit $got)"; exit 1; }; echo "ok: hook passes a clean range"
+# Git exports GIT_DIR to hooks (pushing from a linked worktree, for one). The tip adds
+# a file the earlier commit lacks; the guard must scan each commit's own tree, not
+# the pushing checkout's index.
+add lib/b.ex 'defmodule B, do: nil'; git commit -qm later
+echo "refs/heads/main $(git rev-parse HEAD) refs/heads/main $(git rev-parse HEAD~2)" | \
+  GIT_DIR="$(git rev-parse --absolute-git-dir)" PUBLIC_GUARD_EXTRA_FILE="$work/x.txt" bash scripts/pre-push origin >/dev/null 2>&1
+got=$?; [[ $got -eq 0 ]] || { echo "FAIL: hook with an inherited GIT_DIR rejects a clean range (exit $got)"; exit 1; }; echo "ok: hook ignores an inherited GIT_DIR"
 : > "$work/x.txt"   # readable but empty
 hookrun "$(git rev-parse HEAD~1)"; got=$?; [[ $got -eq 1 ]] || { echo "FAIL: hook runs without extras (exit $got)"; exit 1; }; echo "ok: hook requires extras"
 rm -f "$work/x.txt"
