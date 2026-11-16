@@ -462,6 +462,85 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     assert link_weight_histogram(ctx) == %{1 => 3}
   end
 
+  # A batch whose units share a pair already linked adds one per unit through
+  # the conflict path: the batch's row carries weight 2, and ON CONFLICT adds
+  # it to the existing link.
+  test "a two-unit batch over an existing link adds two to it" do
+    ctx = mode_c_ctx("retain-batch-over-link")
+
+    assert {:ok, %{"success" => true}} =
+             retain_one(ctx, %{"content" => "Ada met Babbage", "entities" => ["Ada", "Babbage"]})
+
+    assert link_weight_histogram(ctx) == %{1 => 1}
+
+    assert {:ok, %{"success" => true}} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "Ada wrote to Babbage",
+                   "context" => "letters",
+                   "entities" => ["Ada", "Babbage"]
+                 },
+                 %{
+                   "content" => "Babbage replied to Ada",
+                   "context" => "letters",
+                   "entities" => ["Babbage", "Ada"]
+                 }
+               ]
+             })
+
+    assert link_weight_histogram(ctx) == %{3 => 1}
+  end
+
+  # A retraction over several units decrements their pairs as one canonical
+  # sequence: every pair, across all of its UPDATE statements, sorts after the
+  # one before it. Two overlapping 50-entity units have 2,150 distinct pairs,
+  # so three statements; streamed per unit, the sequence would restart at the
+  # second unit's lowest pair.
+  test "a multi-unit retraction decrements one canonical pair sequence" do
+    ctx = mode_c_ctx("delete-canonical-sequence")
+    names = Enum.map(1..75, &"Figure #{&1}")
+
+    assert {:ok, %{"success" => true}} =
+             Foresight.retain(ctx, %{
+               "async" => false,
+               "items" => [
+                 %{
+                   "content" => "The first roll call",
+                   "context" => "doc",
+                   "document_id" => "rolls",
+                   "entities" => Enum.slice(names, 0, 50)
+                 },
+                 %{
+                   "content" => "The second roll call",
+                   "context" => "doc",
+                   "document_id" => "rolls",
+                   "entities" => Enum.slice(names, 25, 50)
+                 }
+               ]
+             })
+
+    decrements =
+      capture_link_decrements(fn ->
+        assert {:ok, _} = Foresight.delete_document(ctx, ctx.bank, "rolls")
+      end)
+
+    assert length(decrements) == 3
+
+    pairs =
+      Enum.flat_map(decrements, fn [sources, targets, _deltas | _] ->
+        Enum.zip(sources, targets)
+      end)
+
+    assert length(pairs) == 1_225 + 1_225 - 300
+    assert pairs == Enum.sort(pairs)
+    assert pairs == Enum.uniq(pairs)
+
+    deltas = Enum.flat_map(decrements, fn [_, _, deltas | _] -> deltas end)
+    assert Enum.frequencies(deltas) == %{1 => 1_850, 2 => 300}
+  end
+
   # The link upsert runs inside the retain transaction, so a failure in a later
   # chunk takes the whole retain back with it: the unit, its entities, its
   # mentions and the links of the chunk that did succeed. A statement trigger
@@ -813,6 +892,43 @@ defmodule Foresight.Storage.RetainConnectionScopeTest do
     end
 
     drain_query_sources(%{})
+  end
+
+  # The bound parameters of each entity-link decrement statement, in order.
+  defp capture_link_decrements(fun) do
+    owner = self()
+    handler = "link-decrements-#{System.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:foresight, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          query = metadata[:query] || ""
+
+          if String.starts_with?(query, "UPDATE") and query =~ "unnest(" and
+               query =~ "entity_links" do
+            send(owner, {:link_decrement, metadata[:params]})
+          end
+        end,
+        nil
+      )
+
+    try do
+      fun.()
+    after
+      :telemetry.detach(handler)
+    end
+
+    drain_link_decrements([])
+  end
+
+  defp drain_link_decrements(acc) do
+    receive do
+      {:link_decrement, params} -> drain_link_decrements([params | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 
   defp statement_kind(sql) when is_binary(sql) do

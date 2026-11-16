@@ -4277,44 +4277,49 @@ defmodule Foresight.Storage.Ecto do
       with %Bank{} <-
              repo.get(Bank, bank_id, repo_opts) ||
                {:error, Error.new(:not_found, %{message: "bank not found"})} do
+        # Retracting the observations' entities locks entity and link rows; a
+        # concurrent retain or delete over the same entities can deadlock with
+        # it, so the transaction is retried as the other delete paths are.
         {:ok, response} =
-          repo.transaction(
-            fn ->
-              observation_ids =
+          with_deadlock_retry(fn ->
+            repo.transaction(
+              fn ->
+                observation_ids =
+                  from(unit in MemoryUnit,
+                    where: unit.bank_id == ^bank_id and unit.fact_type == :observation,
+                    select: unit.id
+                  )
+                  |> repo.all(repo_opts)
+
+                retract_unit_entities(repo, bank_id, observation_ids, repo_opts)
+
+                {deleted_count, _} =
+                  from(unit in MemoryUnit, where: unit.id in ^observation_ids)
+                  |> repo.delete_all(repo_opts)
+
                 from(unit in MemoryUnit,
-                  where: unit.bank_id == ^bank_id and unit.fact_type == :observation,
-                  select: unit.id
+                  where: unit.bank_id == ^bank_id and unit.fact_type in [:experience, :world]
                 )
-                |> repo.all(repo_opts)
+                |> repo.update_all([set: [consolidated_at: nil]], repo_opts)
 
-              retract_unit_entities(repo, bank_id, observation_ids, repo_opts)
+                response = %{"deleted_count" => deleted_count}
 
-              {deleted_count, _} =
-                from(unit in MemoryUnit, where: unit.id in ^observation_ids)
-                |> repo.delete_all(repo_opts)
-
-              from(unit in MemoryUnit,
-                where: unit.bank_id == ^bank_id and unit.fact_type in [:experience, :world]
-              )
-              |> repo.update_all([set: [consolidated_at: nil]], repo_opts)
-
-              response = %{"deleted_count" => deleted_count}
-
-              case insert_mutation_audit_log(
-                     repo,
-                     ctx,
-                     "clear_observations",
-                     %{"bank_id" => bank_id},
-                     response,
-                     repo_opts,
-                     started_at
-                   ) do
-                {:ok, _audit_log} -> response
-                {:error, %Error{} = error} -> repo.rollback(error)
-              end
-            end,
-            repo_opts
-          )
+                case insert_mutation_audit_log(
+                       repo,
+                       ctx,
+                       "clear_observations",
+                       %{"bank_id" => bank_id},
+                       response,
+                       repo_opts,
+                       started_at
+                     ) do
+                  {:ok, _audit_log} -> response
+                  {:error, %Error{} = error} -> repo.rollback(error)
+                end
+              end,
+              repo_opts
+            )
+          end)
 
         {:ok, response}
       else
@@ -4334,32 +4339,34 @@ defmodule Foresight.Storage.Ecto do
       case repo.get(MemoryUnit, memory_id, repo_opts) do
         %MemoryUnit{bank_id: ^bank_id} ->
           {:ok, response} =
-            repo.transaction(
-              fn ->
-                {observation_ids, affected_source_ids} =
-                  affected_observation_ids(repo, bank_id, [memory_id], repo_opts)
+            with_deadlock_retry(fn ->
+              repo.transaction(
+                fn ->
+                  {observation_ids, affected_source_ids} =
+                    affected_observation_ids(repo, bank_id, [memory_id], repo_opts)
 
-                retract_unit_entities(repo, bank_id, observation_ids, repo_opts)
-                delete_observation_ids(repo, observation_ids, repo_opts)
-                reset_source_units_for_reconsolidation(repo, affected_source_ids, repo_opts)
+                  retract_unit_entities(repo, bank_id, observation_ids, repo_opts)
+                  delete_observation_ids(repo, observation_ids, repo_opts)
+                  reset_source_units_for_reconsolidation(repo, affected_source_ids, repo_opts)
 
-                response = %{"deleted_count" => length(observation_ids)}
+                  response = %{"deleted_count" => length(observation_ids)}
 
-                case insert_mutation_audit_log(
-                       repo,
-                       ctx,
-                       "clear_memory_observations",
-                       %{"bank_id" => bank_id, "memory_id" => memory_id},
-                       response,
-                       repo_opts,
-                       started_at
-                     ) do
-                  {:ok, _audit_log} -> response
-                  {:error, %Error{} = error} -> repo.rollback(error)
-                end
-              end,
-              repo_opts
-            )
+                  case insert_mutation_audit_log(
+                         repo,
+                         ctx,
+                         "clear_memory_observations",
+                         %{"bank_id" => bank_id, "memory_id" => memory_id},
+                         response,
+                         repo_opts,
+                         started_at
+                       ) do
+                    {:ok, _audit_log} -> response
+                    {:error, %Error{} = error} -> repo.rollback(error)
+                  end
+                end,
+                repo_opts
+              )
+            end)
 
           {:ok, response}
 
@@ -5158,8 +5165,10 @@ defmodule Foresight.Storage.Ecto do
     else
       entity_ids = links |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
+      # Sorted, so that this phase locks entity rows in a canonical order.
       links
       |> Enum.frequencies_by(&elem(&1, 1))
+      |> Enum.sort()
       |> Enum.each(fn {entity_id, mentions} ->
         from(entity in Entity,
           where: entity.id == ^entity_id,
