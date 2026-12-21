@@ -6,7 +6,7 @@ make now than to unmake later.
 ## 1. As a library — the default answer
 
 ```elixir
-{:foresight, "~> 0.4.0", hex: :foresight_memory}
+{:foresight, "~> 0.5.0", hex: :foresight_memory}
 ```
 
 Your application calls `Foresight.recall/3` directly. No serialization, no HTTP,

@@ -264,7 +264,6 @@ defmodule Foresight.Config do
       :nx,
       :bumblebee,
       :exla,
-      :ortex,
       :tokenizers
     ]
   end
@@ -287,7 +286,6 @@ defmodule Foresight.Config do
       :nx,
       :bumblebee,
       :exla,
-      :ortex,
       :tokenizers
     ])
     |> maybe_concat(local_python_ml_modules(local_ml_modules) != [], [:erlport])

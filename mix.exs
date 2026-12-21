@@ -1,7 +1,7 @@
 defmodule Foresight.MixProject do
   use Mix.Project
 
-  @version "0.4.3"
+  @version "0.5.0"
   @source_url "https://github.com/fosferon/foresight"
 
   def project do
@@ -160,10 +160,10 @@ defmodule Foresight.MixProject do
     # deps admit later minors. Loosen a floor deliberately, never silently.
     [
       {:bandit, "~> 1.11", optional: true},
-      {:bumblebee, "~> 0.7.0", optional: true},
+      {:bumblebee, "~> 0.8.0", optional: true},
       {:ecto_sql, "~> 3.13"},
       {:erlport, "~> 0.11.0", optional: true},
-      {:exla, "~> 0.12.0", optional: true},
+      {:exla, "~> 1.1", optional: true},
       {:jason, "~> 1.4"},
       {:hermes_mcp, "~> 0.14.0", optional: true},
       # >= 0.4.4 required: earlier versions drop assistant tool_calls during
@@ -178,10 +178,9 @@ defmodule Foresight.MixProject do
       # fail outright for any consumer rather than degrading. It is nearly free here: its
       # only deps are req and ecto, which this library already carries.
       {:llm_toolkit, "~> 0.1.0"},
-      {:nx, "~> 0.12.0", optional: true},
+      {:nx, "~> 1.1", optional: true},
       {:oban, "~> 2.23"},
-      {:ortex, "~> 0.1.10", optional: true},
-      {:pgvector, "~> 0.3.0"},
+      {:pgvector, "~> 0.4.1"},
       # NOT optional, deliberately. Nineteen modules `import Plug.Conn` /
       # `use Plug.Router` unconditionally, so "optional" was never true — a consumer
       # omitting it got a CompileError, not an absent HTTP surface. The honest choices

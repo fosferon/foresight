@@ -5,7 +5,7 @@
 ```elixir
 # mix.exs
 def deps do
-  [{:foresight, "~> 0.4.0", hex: :foresight_memory}]
+  [{:foresight, "~> 0.5.0", hex: :foresight_memory}]
 end
 ```
 
@@ -61,7 +61,7 @@ With neither, the first LLM call fails with an `LlmCore.LLM.Error`.
 
 ```elixir
 # mix.exs — capabilities you enable, you must also depend on
-{:bumblebee, "~> 0.7"}, {:nx, "~> 0.12"}, {:exla, "~> 0.12"},  # local embeddings
+{:bumblebee, "~> 0.8"}, {:nx, "~> 1.1"}, {:exla, "~> 1.1"},  # local embeddings
 {:llm_core, "~> 0.9.0"}                                        # LLM access
 ```
 

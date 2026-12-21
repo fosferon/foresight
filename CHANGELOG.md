@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-19
+
+### Changed
+
+- The optional local-ML dependencies move to their current releases: `nx` and
+  `exla` `~> 1.1` (from `~> 0.12.0`) and `bumblebee` `~> 0.8.0` (from
+  `~> 0.7.0`). An application that uses the local Bumblebee embedder, reranker
+  or entailment verifier must update its own `nx`, `exla` and `bumblebee`
+  entries to match.
+- `pgvector` is now `~> 0.4.1` (from `~> 0.3.0`), the first release that accepts
+  Nx 1.
+
+### Removed
+
+- `ortex` is no longer an optional dependency, and the local-Bumblebee preflight
+  no longer requires it. Foresight never called it, and its latest release pins
+  `nx ~> 0.6`, which blocks Nx 1. Remove `{:ortex, ...}` from your `mix.exs`
+  unless you use it directly.
+
 ## [0.4.3] — 2026-11-15
 
 ### Fixed

@@ -91,7 +91,6 @@ defmodule Foresight.Fitness.OptionalDependencyTest do
     "bumblebee" => "Bumblebee",
     "nx" => "Nx",
     "exla" => "EXLA",
-    "ortex" => "Ortex",
     "erlport" => "ErlPort",
     "tokenizers" => "Tokenizers"
   }
