@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] — 2026-12-23
+
+### Fixed
+
+- Recall and reflect against a bank with no memories no longer fail when the
+  local Bumblebee reranker is configured. The reranker was handed an empty
+  candidate list, and Bumblebee's tokenizer raises on an empty batch: recall
+  returned 500 and reflect 503. It now returns no results without calling the
+  model, as the sentence-transformers reranker already did.
+- A retained item without a `context` is stored with a blank context, as
+  Hindsight accepts it, instead of failing with a 500. A validation error
+  inside the retain transaction is now returned as `invalid_request` (400)
+  rather than raising.
+
 ## [0.5.0] — 2026-12-19
 
 ### Changed
