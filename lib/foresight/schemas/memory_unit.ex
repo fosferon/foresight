@@ -81,7 +81,18 @@ defmodule Foresight.Schemas.MemoryUnit do
       :consolidation_failed_at,
       :superseded_at
     ])
-    |> validate_required([:bank_id, :fact_type, :content, :context, :embedded_by, :embedded_dim])
+    |> default_blank_context()
+    |> validate_required([:bank_id, :fact_type, :content, :embedded_by, :embedded_dim])
     |> validate_number(:embedded_dim, greater_than: 0)
+  end
+
+  # Context is optional, as in Hindsight: the wire layer sends "" for an item without
+  # one, and Ecto casts "" to nil. Store it as "" (the column is NOT NULL); readers
+  # already render a blank context as absent.
+  defp default_blank_context(changeset) do
+    case get_field(changeset, :context) do
+      nil -> put_change(changeset, :context, "")
+      _ -> changeset
+    end
   end
 end

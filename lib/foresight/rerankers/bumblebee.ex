@@ -4,6 +4,10 @@ defmodule Foresight.Rerankers.Bumblebee do
   @behaviour Foresight.Reranker
 
   @impl true
+  # An empty bank, or a window the prefilter emptied, gives no candidates. Bumblebee's
+  # tokenizer raises Enum.EmptyError on an empty batch, so never call the serving.
+  def rerank(_query, [] = _candidates, _opts), do: {:ok, []}
+
   def rerank(query, candidates, opts) when is_binary(query) and is_list(candidates) do
     serving_name = Keyword.get(opts, :reranker_serving_name, ml_config(:reranker_serving_name))
 

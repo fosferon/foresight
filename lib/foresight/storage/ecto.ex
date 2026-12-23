@@ -252,6 +252,16 @@ defmodule Foresight.Storage.Ecto do
            transaction_ms
          )}
       else
+        # The transaction result arrives wrapped by timed_ms/1 as {result, ms}.
+        {{:error, _step, %Ecto.Changeset{} = changeset, _changes}, _ms} ->
+          {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
+
+        {{:error, _step, %Error{} = error, _changes}, _ms} ->
+          {:error, error}
+
+        {{:error, %Error{} = error}, _ms} ->
+          {:error, error}
+
         {:error, _step, %Ecto.Changeset{} = changeset, _changes} ->
           {:error, Error.new(:invalid_request, %{message: format_changeset(changeset)})}
 
