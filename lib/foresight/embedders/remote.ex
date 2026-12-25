@@ -73,14 +73,14 @@ defmodule Foresight.Embedders.Remote do
     end
   end
 
-  # Every chargeable call lands in the operation's usage ledger (Foresight.Usage;
-  # a no-op when none is open): the provider's reported token count, the model
+  # Every chargeable call is charged (Foresight.Usage.charge/1): the telemetry
+  # event always, and the operation's usage ledger when one is open: the provider's reported token count, the model
   # that answered, the endpoint host and the request id, so a consumer can bill
   # pass-through-at-cost and reconcile against the provider's own records.
   defp record_usage(decoded, model, base_url, text_count, status) do
     usage = Map.get(decoded, "usage") || %{}
 
-    Foresight.Usage.record(%{
+    Foresight.Usage.charge(%{
       "kind" => "embedding",
       "provider" => "remote",
       "endpoint" => endpoint_host(base_url),

@@ -49,6 +49,12 @@ defmodule Foresight.Storage.Consolidation do
     repo_opts = callbacks.repo_opts.(ctx)
     started_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
 
+    # Consolidation's merge calls cost tokens and usually run in a background job
+    # no caller waits on. Count them in a ledger of their own and keep the total on
+    # the audit row and the result, so the spend is recorded where an operator and
+    # a host can read it. The caller (Storage.Ecto.consolidate) closes the ledger.
+    Foresight.Usage.start()
+
     with {:ok, bank} <- callbacks.fetch_bank.(repo, ctx.bank, repo_opts) do
       base = %{
         ctx: ctx,
@@ -83,7 +89,8 @@ defmodule Foresight.Storage.Consolidation do
             "chunks_deferred" => acc.stale,
             "scopes_consolidated" => MapSet.size(acc.scopes_consolidated),
             "scopes_seen" => MapSet.size(acc.scopes_seen),
-            "operation" => "consolidate"
+            "operation" => "consolidate",
+            "usage" => Foresight.Usage.report(Foresight.Usage.current())
           }
 
           case callbacks.audit_log.(

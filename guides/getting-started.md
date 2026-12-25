@@ -155,6 +155,28 @@ Retain and recall results carry `"usage"` when the operation made a chargeable
 call: token totals, and one entry per call with its kind (`llm` or `embedding`),
 pipeline role, provider, model, request id and status. With local embedders and no
 LLM nothing is chargeable, so the key is `nil` on retain and absent on recall.
+Consolidation results, and the audit row of each consolidation run, carry it the
+same way.
+
+Not every chargeable call has a caller waiting for its result. Consolidation run
+by a background job, an async retain and a mental-model refresh all spend tokens
+that no reply reports. To meter everything, attach to the telemetry event emitted
+for **every** chargeable call, whoever asked for it:
+
+```elixir
+:telemetry.attach("my-meter", Foresight.Usage.event(), &MyApp.Meter.handle/4, nil)
+
+# event:        [:foresight, :usage, :call]
+# measurements: %{input_tokens: n, output_tokens: n, total_tokens: n}
+# metadata:     %{entry: entry, operation: "consolidate", bank: "...",
+#                 tenant_id: "...", mode: "mode_a", origin: "background",
+#                 job: "consolidate"}
+```
+
+`origin` is `"request"` for a call made for a request whose reply already carries
+it under `"usage"`, and `"background"` for work no reply reports. Meter from the
+event alone, or from replies plus the `"background"` events, never both in full,
+or request calls are counted twice.
 
 ### The one trap
 

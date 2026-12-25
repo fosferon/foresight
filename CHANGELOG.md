@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] — 2026-12-25
+
+### Added
+
+- Every chargeable call (LLM or remote embedding) now emits a
+  `[:foresight, :usage, :call]` telemetry event with its token counts and its
+  scope: operation, bank, tenant, mode, whether it served a request or
+  background work, and the background job that started it. Work no caller waits
+  for, such as consolidation run by a job, an async retain or a mental-model
+  refresh, can now be metered by the host. `Foresight.Usage.event/0` returns the
+  event name; the getting-started guide shows how to attach.
+- Consolidation results and their audit rows carry `"usage"`, like retain and
+  recall results.
+
+### Fixed
+
+- Consolidation's merge calls were not counted anywhere: no ledger was open in
+  the job that ran them, so their token counts were dropped.
+- Reflect's tool-calling LLM calls were not added to the usage ledger.
+- Usage ledgers nest. A ledger opened inside another, such as a recall run by
+  reflect or a refresh inside consolidation, used to reset the outer one; its
+  entries are now reported on its own result and also counted by the enclosing
+  operation.
+
 ## [0.5.1] — 2026-12-23
 
 ### Fixed

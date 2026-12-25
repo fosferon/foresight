@@ -10,11 +10,24 @@ defmodule Foresight.Jobs.RetainWorker do
   alias Foresight.TenantScope
   alias Oban.Job
 
+  # Every chargeable call this job makes is reported by Foresight.Usage's
+  # [:foresight, :usage, :call] event with origin "background": no reply carries
+  # it back to whoever asked for the work, so the event is where it is counted.
   @impl Oban.Worker
-  def perform(%Oban.Job{
-        id: job_id,
-        args: %{"context" => context_map, "payload" => payload} = args
-      }) do
+  def perform(%Oban.Job{args: %{"context" => context_map}} = job) do
+    scope =
+      context_map
+      |> context_from_map()
+      |> Foresight.Usage.ctx_scope("retain")
+      |> Map.merge(%{"origin" => "background", "job" => "retain"})
+
+    Foresight.Usage.with_scope(scope, fn -> perform_scoped(job) end)
+  end
+
+  defp perform_scoped(%Oban.Job{
+         id: job_id,
+         args: %{"context" => context_map, "payload" => payload} = args
+       }) do
     ctx = context_from_map(context_map)
     storage = Foresight.Config.get(:engine, :storage, Foresight.Storage.Ecto)
     repo = Foresight.Config.get(:engine, :repo, Foresight.Repo)

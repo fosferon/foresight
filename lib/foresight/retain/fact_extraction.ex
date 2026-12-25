@@ -188,11 +188,9 @@ defmodule Foresight.Retain.FactExtraction do
       concurrency ->
         chunks
         |> Task.async_stream(
-          fn chunk ->
-            Foresight.Usage.start()
-            result = fun.(chunk)
-            {result, Foresight.Usage.drain()}
-          end,
+          # Keeps the caller's usage scope in the task, and returns the task's
+          # ledger entries for the caller's ledger.
+          Foresight.Usage.in_task(fun),
           max_concurrency: concurrency,
           ordered: true,
           timeout: task_timeout(opts[:deadline_at]),
@@ -200,7 +198,7 @@ defmodule Foresight.Retain.FactExtraction do
         )
         |> Enum.map(fn
           {:ok, {result, usage_entries}} ->
-            Enum.each(usage_entries, &Foresight.Usage.record/1)
+            Foresight.Usage.merge(usage_entries)
             result
 
           {:exit, :timeout} ->

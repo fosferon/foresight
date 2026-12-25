@@ -53,15 +53,17 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
       end
     end
 
-    # Every call is written to the operation's usage ledger (Foresight.Usage), a
-    # no-op when the caller opened none. `:usage_role` names the pipeline stage
-    # (extract, consolidate, ...) so consumers can attribute cost per stage.
+    # Every call is charged (Foresight.Usage.charge/1): written to the operation's
+    # usage ledger when one is open, and always emitted as a [:foresight, :usage,
+    # :call] telemetry event, so background work no reply reports is still counted.
+    # `:usage_role` names the pipeline stage (extract, consolidate, ...) so
+    # consumers can attribute cost per stage.
     defp record_usage(response, _provider, opts) do
-      Foresight.Usage.record(Foresight.Usage.llm_entry(response, Keyword.get(opts, :usage_role)))
+      Foresight.Usage.charge(Foresight.Usage.llm_entry(response, Keyword.get(opts, :usage_role)))
     end
 
     defp record_usage_error(provider, opts) do
-      Foresight.Usage.record(
+      Foresight.Usage.charge(
         Foresight.Usage.llm_error_entry(provider, Keyword.get(opts, :usage_role))
       )
     end
@@ -114,10 +116,20 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
         |> maybe_put_opt(:tool_choice, opts[:tool_choice])
         |> maybe_put_opt(:max_tokens, opts[:max_tokens])
 
+      # Charged like the structured calls: reflect's agentic loop runs on this one,
+      # and its tokens must reach the ledger and the usage event too.
       case safe_dispatch(provider, messages, provider_call_opts) do
-        {:ok, {:ok, %LlmCore.LLM.Response{} = response}} -> {:ok, response}
-        {:ok, {:error, error}} -> {:error, error}
-        {:error, error} -> {:error, error}
+        {:ok, {:ok, %LlmCore.LLM.Response{} = response}} ->
+          record_usage(response, provider, opts)
+          {:ok, response}
+
+        {:ok, {:error, error}} ->
+          record_usage_error(provider, opts)
+          {:error, error}
+
+        {:error, error} ->
+          record_usage_error(provider, opts)
+          {:error, error}
       end
     end
 

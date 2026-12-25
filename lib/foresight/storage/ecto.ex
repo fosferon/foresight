@@ -87,7 +87,7 @@ defmodule Foresight.Storage.Ecto do
 
   def retain(ctx, %{"items" => items} = payload, opts) when is_list(items) do
     case validate_retain_item_sizes(items) do
-      :ok -> do_retain(ctx, payload, opts)
+      :ok -> Foresight.Usage.operation(ctx, "retain", fn -> do_retain(ctx, payload, opts) end)
       {:error, %Error{} = error} -> {:error, error}
     end
   end
@@ -273,6 +273,15 @@ defmodule Foresight.Storage.Ecto do
 
   @impl true
   def recall(ctx, %{"query" => query} = payload, opts) when is_binary(query) do
+    Foresight.Usage.operation(ctx, "recall", fn -> do_recall(ctx, query, payload, opts) end)
+  end
+
+  def recall(_ctx, _payload, _opts) do
+    {:error,
+     Error.new(:invalid_request, %{message: "recall payload must include a query string"})}
+  end
+
+  defp do_recall(ctx, query, payload, opts) do
     repo = Keyword.fetch!(opts, :repo)
     embedder = Keyword.fetch!(opts, :embedder)
     reranker = Keyword.fetch!(opts, :reranker)
@@ -302,11 +311,6 @@ defmodule Foresight.Storage.Ecto do
       {:error, reason} ->
         {:error, Error.new(:internal, %{message: "recall failed: #{inspect(reason)}"})}
     end
-  end
-
-  def recall(_ctx, _payload, _opts) do
-    {:error,
-     Error.new(:invalid_request, %{message: "recall payload must include a query string"})}
   end
 
   # Phase 1 (scoped: bank config read only), then payload normalization, embedding
@@ -589,17 +593,31 @@ defmodule Foresight.Storage.Ecto do
 
   @impl true
   def reflect(ctx, %{"query" => query} = payload, opts) when is_binary(query) do
+    Foresight.Usage.operation(ctx, "reflect", fn -> do_reflect(ctx, query, payload, opts) end)
+  end
+
+  def reflect(_ctx, _payload, _opts) do
+    {:error,
+     Error.new(:invalid_request, %{message: "reflect payload must include a query string"})}
+  end
+
+  defp do_reflect(ctx, query, payload, opts) do
     timeout_ms = Keyword.get(opts, :reflect_timeout_ms, 120_000)
     previous_trap_exit = Process.flag(:trap_exit, true)
 
     try do
+      # The task keeps this operation's usage scope, and its ledger entries come
+      # back to the caller's ledger (a refresh inside consolidation counts there).
       task =
-        Task.async(fn ->
-          reflect_once(ctx, query, payload, opts)
-        end)
+        Task.async(
+          Foresight.Usage.in_task(fn ->
+            reflect_once(ctx, query, payload, opts)
+          end)
+        )
 
       case Task.yield(task, timeout_ms) do
-        {:ok, result} ->
+        {:ok, {result, usage_entries}} ->
+          Foresight.Usage.merge(usage_entries)
           result
 
         {:exit, reason} ->
@@ -616,11 +634,6 @@ defmodule Foresight.Storage.Ecto do
     after
       Process.flag(:trap_exit, previous_trap_exit)
     end
-  end
-
-  def reflect(_ctx, _payload, _opts) do
-    {:error,
-     Error.new(:invalid_request, %{message: "reflect payload must include a query string"})}
   end
 
   defp reflect_once(ctx, query, payload, opts) do
@@ -2966,6 +2979,10 @@ defmodule Foresight.Storage.Ecto do
 
   @impl true
   def consolidate(ctx, payload, opts) when is_map(payload) do
+    Foresight.Usage.operation(ctx, "consolidate", fn -> do_consolidate(ctx, payload, opts) end)
+  end
+
+  defp do_consolidate(ctx, payload, opts) do
     repo = Keyword.fetch!(opts, :repo)
     scope = fn fun -> with_tenant_scope(ctx, repo, opts, fun) end
 

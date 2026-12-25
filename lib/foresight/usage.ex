@@ -1,50 +1,247 @@
 defmodule Foresight.Usage do
   @moduledoc """
-  Ledger of the chargeable calls made while serving one operation.
+  Ledger of the chargeable calls made while serving one operation, and the
+  telemetry event that reports every such call.
 
-  Retain and recall open a ledger in the calling process, the LLM adapter and the
-  remote embedder record every call they make into it, and the operation closes it
-  and reports the entries on its result under `"usage"`. Each entry names the kind
-  of call, the provider and model, the token counts the provider reported, the
-  request id when one was returned, and whether the call succeeded, so a consumer
-  can attribute cost deterministically and audit it against the provider's own
-  records.
+  Retain, recall and consolidation open a ledger in the calling process, the LLM
+  adapter and the remote embedder record every call they make into it, and the
+  operation closes it and reports the entries on its result under `"usage"`.
+  Each entry names the kind of call, the provider and model, the token counts the
+  provider reported, the request id when one was returned, and whether the call
+  succeeded, so a consumer can attribute cost deterministically and audit it
+  against the provider's own records.
 
   `"usage"` is `nil` when no chargeable call happened: local embedders and the Noop
   LLM record nothing, so the default configuration is unchanged.
+
+  ## Ledgers nest
+
+  A ledger opened while another is open in the same process stacks on top of it.
+  Closing it returns its own entries and adds them to the ledger below, so an
+  operation run inside another (a mental-model refresh inside consolidation, a
+  recall inside reflect) is reported on its own result and still counted by the
+  enclosing one.
+
+  ## Every call, whoever asked for it
+
+  A ledger only reaches a caller that waits for a result. Work no request waits
+  for, such as consolidation run by a background job, has nobody to return it to.
+  So every chargeable call also emits one telemetry event, whether or not a ledger
+  is open:
+
+      [:foresight, :usage, :call]
+
+  - measurements: `%{input_tokens: n, output_tokens: n, total_tokens: n}`
+  - metadata: `%{entry: entry, operation: op, bank: bank, tenant_id: id,
+    mode: mode, origin: "request" | "background", job: job | nil}`
+
+  `operation` is the innermost operation that made the call (a refresh's reflect
+  reports `"reflect"`); `job` names the background job that started the work
+  (`"consolidate"`, `"retain"`, `"refresh_mental_model"`), `nil` for a request.
+
+  The event stream is the complete record of chargeable calls. `origin` says
+  whether the call was made for a request whose reply already carries it under
+  `"usage"` (`"request"`), or for work no reply reports, such as a background
+  consolidation or an async retain run by its job (`"background"`). A host that
+  meters from the event must not also add the `"usage"` of replies, or it counts
+  `"request"` calls twice. The scope fields are `nil` when a call runs outside
+  any scoped operation.
   """
 
   @key :foresight_usage_ledger
+  @scope_key :foresight_usage_scope
+  @event [:foresight, :usage, :call]
 
   @type entry :: %{required(String.t()) => term()}
 
-  @doc "Open a fresh ledger in the current process."
+  @doc "The telemetry event emitted for every chargeable call."
+  @spec event() :: [atom()]
+  def event, do: @event
+
+  @doc "Open a fresh ledger in the current process, on top of any open one."
   @spec start() :: :ok
   def start do
-    Process.put(@key, [])
+    Process.put(@key, [[] | stack()])
     :ok
   end
 
   @doc """
-  Record one call. A no-op when no ledger is open, so adapters can always call it.
-  Missing token counts default to zero; `"status"` defaults to `"ok"`.
+  Record one call into the open ledger. A no-op when no ledger is open. Missing
+  token counts default to zero; `"status"` defaults to `"ok"`.
+
+  This does **not** emit the telemetry event: it is also used to carry entries
+  from a task's ledger back into its parent's (`in_task/1`). Adapters that make a
+  chargeable call use `charge/1`.
   """
   @spec record(map()) :: :ok
   def record(entry) when is_map(entry) do
-    case Process.get(@key) do
-      nil -> :ok
-      entries -> Process.put(@key, [normalize(entry) | entries])
+    case stack() do
+      [] -> :ok
+      [top | rest] -> Process.put(@key, [[normalize(entry) | top] | rest])
     end
 
     :ok
   end
 
-  @doc "Close the ledger and return its entries in call order."
+  @doc """
+  Account for one chargeable call made in this process: emit the telemetry event
+  with the current scope, and record the entry into the open ledger, if any.
+  """
+  @spec charge(map()) :: :ok
+  def charge(entry) when is_map(entry) do
+    entry = normalize(entry)
+    emit(entry)
+    record(entry)
+  end
+
+  @doc """
+  Close the top ledger and return its entries in call order. The entries are also
+  added to the ledger below it, if one is open.
+  """
   @spec drain() :: [entry()]
   def drain do
-    entries = Process.get(@key) || []
-    Process.delete(@key)
-    Enum.reverse(entries)
+    case stack() do
+      [] ->
+        Process.delete(@key)
+        []
+
+      [top] ->
+        Process.delete(@key)
+        Enum.reverse(top)
+
+      [top, below | rest] ->
+        Process.put(@key, [top ++ below | rest])
+        Enum.reverse(top)
+    end
+  end
+
+  @doc "The entries of the top ledger so far, in call order, without closing it."
+  @spec current() :: [entry()]
+  def current do
+    case stack() do
+      [] -> []
+      [top | _] -> Enum.reverse(top)
+    end
+  end
+
+  @doc """
+  Run `fun` with `attrs` merged into the usage scope that `charge/1` reports.
+  Keys already set by an enclosing scope are overridden by `attrs`; `"origin"`
+  defaults to `"request"` and is inherited when `attrs` does not set it, so a
+  background job that sets `"origin" => "background"` keeps it for every
+  operation it runs. The previous scope is restored afterwards.
+  """
+  @spec with_scope(map(), (-> result)) :: result when result: term()
+  def with_scope(attrs, fun) when is_map(attrs) and is_function(fun, 0) do
+    previous = Process.get(@scope_key)
+
+    Process.put(
+      @scope_key,
+      %{"origin" => "request"} |> Map.merge(previous || %{}) |> Map.merge(attrs)
+    )
+
+    try do
+      fun.()
+    after
+      if previous,
+        do: Process.put(@scope_key, previous),
+        else: Process.delete(@scope_key)
+    end
+  end
+
+  @doc """
+  Run one operation on `ctx` named `operation`: its chargeable calls carry that
+  scope, and any ledger it leaves open (an error path that returned before
+  draining) is closed afterwards, its entries added to the ledger below, so
+  nothing is lost and the stack never grows across operations.
+  """
+  @spec operation(map(), String.t(), (-> result)) :: result when result: term()
+  def operation(ctx, operation, fun) when is_function(fun, 0) do
+    depth = length(stack())
+
+    with_scope(ctx_scope(ctx, operation), fn ->
+      try do
+        fun.()
+      after
+        close_to(depth)
+      end
+    end)
+  end
+
+  defp close_to(depth) do
+    if length(stack()) > depth do
+      _ = drain()
+      close_to(depth)
+    else
+      :ok
+    end
+  end
+
+  @doc "Scope attributes for an operation on `ctx`."
+  @spec ctx_scope(map(), String.t()) :: map()
+  def ctx_scope(ctx, operation) do
+    %{
+      "operation" => operation,
+      "bank" => Map.get(ctx, :bank),
+      "tenant_id" => Map.get(ctx, :tenant_id),
+      "mode" => stringify(Map.get(ctx, :mode))
+    }
+  end
+
+  @doc """
+  Wrap a function that will run in another process (a `Task`), so the calls it
+  makes keep the caller's scope and reach the caller's ledger. The wrapped
+  function returns `{result, entries}`; pass the entries to `merge/1` in the
+  caller. Accepts functions of arity 0 and 1.
+  """
+  @spec in_task(function()) :: function()
+  def in_task(fun) when is_function(fun, 0) do
+    scope = Process.get(@scope_key)
+    fn -> run_in_task(scope, fun) end
+  end
+
+  def in_task(fun) when is_function(fun, 1) do
+    scope = Process.get(@scope_key)
+    fn arg -> run_in_task(scope, fn -> fun.(arg) end) end
+  end
+
+  @doc "Add entries returned by an `in_task/1` function to the open ledger."
+  @spec merge([entry()]) :: :ok
+  def merge(entries) when is_list(entries) do
+    Enum.each(entries, &record/1)
+  end
+
+  defp run_in_task(scope, fun) do
+    if scope, do: Process.put(@scope_key, scope)
+    start()
+    result = fun.()
+    {result, drain()}
+  end
+
+  defp emit(entry) do
+    scope = Process.get(@scope_key) || %{}
+
+    :telemetry.execute(
+      @event,
+      %{
+        input_tokens: entry["input_tokens"],
+        output_tokens: entry["output_tokens"],
+        total_tokens: entry["total_tokens"]
+      },
+      %{
+        entry: entry,
+        operation: scope["operation"],
+        bank: scope["bank"],
+        tenant_id: scope["tenant_id"],
+        mode: scope["mode"],
+        origin: scope["origin"],
+        job: scope["job"]
+      }
+    )
+  end
+
+  defp stack do
+    Process.get(@key) || []
   end
 
   @doc """

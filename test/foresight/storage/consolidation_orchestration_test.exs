@@ -51,6 +51,32 @@ defmodule Foresight.Storage.ConsolidationOrchestrationTest do
     end
   end
 
+  # Charges every merge call the way the real LLM adapter does (Usage.charge/1),
+  # with fixed token counts, then delegates to FakeLLM.
+  defmodule ChargingMergeLLM do
+    @moduledoc false
+    @behaviour Foresight.LLM
+
+    @impl true
+    def complete_structured(prompt, messages, module, opts),
+      do: FakeLLM.complete_structured(prompt, messages, module, opts)
+
+    @impl true
+    def complete_json_schema(prompt, messages, schema, opts) do
+      Foresight.Usage.charge(%{
+        "kind" => "llm",
+        "role" => "consolidate",
+        "provider" => "stub",
+        "model" => "stub-model",
+        "input_tokens" => 100,
+        "output_tokens" => 20,
+        "total_tokens" => 120
+      })
+
+      FakeLLM.complete_json_schema(prompt, messages, schema, opts)
+    end
+  end
+
   # Fails the merge whenever a "POISON" fact is in the batch; otherwise delegates
   # to FakeLLM. Models a fact that reliably breaks the LLM structured output.
   defmodule PoisonFactLLM do
@@ -390,6 +416,77 @@ defmodule Foresight.Storage.ConsolidationOrchestrationTest do
 
     {:ok, groups} = CP.consolidation_groups(Foresight.Repo, @bank_id, %{}, [])
     assert groups == []
+  end
+
+  test "background consolidation records its token usage on the audit row and emits it" do
+    for i <- 1..5, do: insert_fact!("helen likes item #{i}", ["user:helen"])
+    bank = bank(%{"consolidation_llm_batch_size" => 2})
+    test_pid = self()
+    handler_id = {__MODULE__, :usage, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        Foresight.Usage.event(),
+        &__MODULE__.forward_usage/4,
+        test_pid
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    callbacks =
+      Map.put(callbacks(bank), :audit_log, fn _repo, _ctx, action, _payload, result, _o, _s ->
+        send(test_pid, {:audit_row, action, result})
+        {:ok, result}
+      end)
+
+    # What ConsolidateWorker does around the storage call.
+    scope =
+      ctx()
+      |> Foresight.Usage.ctx_scope("consolidate")
+      |> Map.merge(%{"origin" => "background", "job" => "consolidate"})
+
+    assert {:ok, result} =
+             Foresight.Usage.with_scope(scope, fn ->
+               Foresight.Usage.operation(ctx(), "consolidate", fn ->
+                 Consolidation.consolidate(ctx(), %{}, opts(ChargingMergeLLM), callbacks)
+               end)
+             end)
+
+    calls = Enum.count(result["usage"]["calls"])
+    assert calls >= 3
+    assert result["usage"]["input_tokens"] == 100 * calls
+    assert result["usage"]["output_tokens"] == 20 * calls
+    assert result["usage"]["failed_calls"] == 0
+
+    assert_receive {:audit_row, "consolidate", %{"usage" => audit_usage}}
+    assert audit_usage == result["usage"]
+
+    for _ <- 1..calls do
+      assert_receive {:usage_call, %{input_tokens: 100, output_tokens: 20},
+                      %{
+                        operation: "consolidate",
+                        origin: "background",
+                        job: "consolidate",
+                        bank: @bank_id,
+                        tenant_id: "t"
+                      }}
+    end
+
+    refute_receive {:usage_call, _, _}
+  end
+
+  test "a consolidation that makes no chargeable call reports usage nil" do
+    insert_fact!("ivan likes tea", ["user:ivan"])
+
+    assert {:ok, %{"usage" => nil}} =
+             Foresight.Usage.operation(ctx(), "consolidate", fn ->
+               Consolidation.consolidate(ctx(), %{}, opts(FakeLLM), callbacks(bank()))
+             end)
+  end
+
+  def forward_usage(_event, measurements, metadata, test_pid) do
+    if metadata.bank == @bank_id, do: send(test_pid, {:usage_call, measurements, metadata})
   end
 
   defp ctx, do: %Foresight.Context{tenant_id: "t", mode: :mode_a, bank: @bank_id}
