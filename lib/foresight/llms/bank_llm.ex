@@ -28,7 +28,7 @@ defmodule Foresight.LLMs.BankLLM do
   key, the result carries `api_key: nil` and `key_source: "none"`. A nil here only
   blocks the server's configured options; llm_core providers would still fall back
   to their own credentials (`OPENAI_API_KEY`, application config) for a call without
-  a key. So the adapter, `Foresight.LLMs.LlmCore`, refuses such a call before it is
+  a key. So the LlmCore adapter refuses such a call before it is
   sent unless the provider sends no key at all (Ollama). It also refuses a bank's key
   on a provider that ignores per-call keys, because the call would be paid with the
   server's credential while the bank believes its own key pays.
