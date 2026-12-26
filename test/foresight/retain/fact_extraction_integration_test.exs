@@ -58,6 +58,27 @@ defmodule Foresight.Retain.FactExtractionIntegrationTest do
     end
   end
 
+  # Reports every call's options to the test, answers extraction with the
+  # splitting facts and everything else with the generic fake.
+  defmodule KeyCaptureLLM do
+    def complete_json_schema(prompt, messages, schema, opts) do
+      send(Application.fetch_env!(:foresight, :key_capture_pid), {:llm_call, opts})
+
+      case Keyword.get(opts, :usage_role) do
+        :extract ->
+          SplittingLLM.complete_json_schema(prompt, messages, schema, opts)
+
+        _other ->
+          Foresight.TestSupport.FakeLLM.complete_json_schema(prompt, messages, schema, opts)
+      end
+    end
+
+    def complete_structured(prompt, messages, module, opts) do
+      send(Application.fetch_env!(:foresight, :key_capture_pid), {:llm_call, opts})
+      Foresight.TestSupport.FakeLLM.complete_structured(prompt, messages, module, opts)
+    end
+  end
+
   setup_all do
     harness = PostgresHarness.start!()
     repo_config = Application.get_env(:foresight, Foresight.Repo, [])
@@ -153,6 +174,109 @@ defmodule Foresight.Retain.FactExtractionIntegrationTest do
     convo = Enum.find(units, &String.contains?(&1.content, "evening classes"))
     assert Enum.all?(events, &(not is_nil(&1.occurred_start)))
     assert is_nil(convo.occurred_start)
+  end
+
+  test "retain extraction and consolidation run on the bank's own key" do
+    Application.put_env(:foresight, :key_capture_pid, self())
+    on_exit(fn -> Application.delete_env(:foresight, :key_capture_pid) end)
+
+    Application.put_env(
+      :foresight,
+      :engine,
+      Keyword.merge(engine_config(KeyCaptureLLM, "concise"),
+        provider_opts: [model: "server-model", api_key: "sk-server"],
+        retain_extraction_provider_opts: [model: "server-json-model", api_key: "sk-server-json"]
+      )
+    )
+
+    ctx = %Context{tenant_id: "fx-key-tenant", mode: :mode_a, bank: "fx-key-bank"}
+    assert {:ok, _} = Foresight.put_bank(ctx, "fx-key-bank", %{"name" => "Key bank"})
+
+    assert {:ok, _} =
+             Foresight.update_bank_config(ctx, "fx-key-bank", %{"llm_api_key" => "sk-bank"})
+
+    {:ok, %{"success" => true}} =
+      Foresight.retain(ctx, %{
+        "async" => false,
+        "items" => [
+          %{"content" => "user: I signed up for Spanish and pottery.", "context" => "chat"}
+        ]
+      })
+
+    extract = drain_llm_calls()
+    assert [_ | _] = extract
+    assert Enum.any?(extract, &(&1[:usage_role] == :extract))
+
+    for opts <- extract do
+      assert opts[:provider_opts][:api_key] == "sk-bank"
+      assert opts[:key_source] == "bank"
+    end
+
+    # The bank's key replaces the server's, not the server's extraction model.
+    assert Enum.find(extract, &(&1[:usage_role] == :extract))[:provider_opts][:model] ==
+             "server-json-model"
+
+    assert {:ok, _} = Foresight.consolidate(ctx, %{"async" => false})
+
+    consolidate = Enum.filter(drain_llm_calls(), &(&1[:usage_role] == :consolidate))
+    assert [_ | _] = consolidate
+
+    for opts <- consolidate do
+      assert opts[:provider_opts][:api_key] == "sk-bank"
+      assert opts[:key_source] == "bank"
+    end
+  end
+
+  test "reflect: a caller's key does not follow a bank to its own endpoint, and is labelled caller" do
+    Application.put_env(:foresight, :key_capture_pid, self())
+    on_exit(fn -> Application.delete_env(:foresight, :key_capture_pid) end)
+    put_engine(KeyCaptureLLM, "concise")
+
+    ctx = %Context{tenant_id: "fx-caller-tenant", mode: :mode_a, bank: "fx-caller-bank"}
+    assert {:ok, _} = Foresight.put_bank(ctx, "fx-caller-bank", %{"name" => "Caller bank"})
+
+    {:ok, %{"success" => true}} =
+      Foresight.retain(ctx, %{
+        "async" => false,
+        "items" => [%{"content" => "user: I signed up for Spanish.", "context" => "chat"}]
+      })
+
+    _ = drain_llm_calls()
+    caller_opts = [provider_opts: [api_key: "sk-caller"]]
+
+    # No bank settings: the caller's key is used, and recorded as the caller's.
+    {:ok, _} = Foresight.reflect(ctx, %{"query" => "What did I sign up for?"}, caller_opts)
+    reflect = Enum.reject(drain_llm_calls(), &(&1[:usage_role] in [:extract, :consolidate]))
+    assert [_ | _] = reflect
+
+    for opts <- reflect do
+      assert opts[:provider_opts][:api_key] == "sk-caller"
+      assert opts[:key_source] == "caller"
+    end
+
+    # The bank moves the endpoint without a key: the caller's key is not sent there.
+    assert {:ok, _} =
+             Foresight.update_bank_config(ctx, "fx-caller-bank", %{
+               "llm_base_url" => "https://bank-endpoint.invalid/v1"
+             })
+
+    {:ok, _} = Foresight.reflect(ctx, %{"query" => "What did I sign up for?"}, caller_opts)
+    reflect = Enum.reject(drain_llm_calls(), &(&1[:usage_role] in [:extract, :consolidate]))
+    assert [_ | _] = reflect
+
+    for opts <- reflect do
+      assert opts[:provider_opts][:base_url] == "https://bank-endpoint.invalid/v1"
+      assert Keyword.fetch!(opts[:provider_opts], :api_key) == nil
+      assert opts[:key_source] == "none"
+    end
+  end
+
+  defp drain_llm_calls(acc \\ []) do
+    receive do
+      {:llm_call, opts} -> drain_llm_calls([opts | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 
   test "materialized entities come from the LLM fact.entities, not a regex over content" do
@@ -461,7 +585,11 @@ defmodule Foresight.Retain.FactExtractionIntegrationTest do
   end
 
   defp put_engine(llm, extraction_mode, embedder \\ Foresight.TestSupport.FakeEmbedder) do
-    Application.put_env(:foresight, :engine,
+    Application.put_env(:foresight, :engine, engine_config(llm, extraction_mode, embedder))
+  end
+
+  defp engine_config(llm, extraction_mode, embedder \\ Foresight.TestSupport.FakeEmbedder) do
+    [
       storage: Foresight.Storage.Ecto,
       repo: Foresight.Repo,
       embedder: embedder,
@@ -471,7 +599,7 @@ defmodule Foresight.Retain.FactExtractionIntegrationTest do
       oban_name: Foresight.Oban,
       reranker_serving_name: Foresight.ML.RerankerServing,
       retain_extraction_mode: extraction_mode
-    )
+    ]
   end
 
   # Drive one retain whose sole fact carries exactly `entities`, at `mentioned_at`.

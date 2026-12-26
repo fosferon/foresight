@@ -19,8 +19,7 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
 
     @impl true
     def complete_structured(prompt, messages, response_module, opts) do
-      provider_opts =
-        Keyword.merge(config(:provider_opts, []), Keyword.get(opts, :provider_opts, []))
+      provider_opts = call_provider_opts(opts)
 
       {provider, provider_opts} =
         resolve_provider_and_opts(
@@ -29,28 +28,30 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
           {:json_schema, schema_for(response_module)}
         )
 
-      prompt_input = if messages == [], do: prompt_messages(prompt), else: messages
-      response_format = {:json_schema, schema_for(response_module)}
-      provider_call_opts = Keyword.put(provider_opts, :response_format, response_format)
+      with_key_check(provider, opts, fn opts ->
+        prompt_input = if messages == [], do: prompt_messages(prompt), else: messages
+        response_format = {:json_schema, schema_for(response_module)}
+        provider_call_opts = Keyword.put(provider_opts, :response_format, response_format)
 
-      with {:ok, dispatch_result} <- safe_dispatch(provider, prompt_input, provider_call_opts),
-           {:ok, response} <- safe_process_response(provider, dispatch_result, response_format) do
-        record_usage(response, provider, opts)
-        {:ok, to_struct(response_module, response.structured)}
-      else
-        # A fenced/loose-JSON body (gpt-oss:20b wraps structured output in ```json)
-        # would otherwise hard-fail every caller — including the reflect agentic loop,
-        # which then aborts the whole reflect. Best-effort recover into the struct
-        # (same fix retain/consolidation already have via the same fix); unrecoverable
-        # errors (connection, non-JSON) fall through unchanged.
-        {:error, reason} = error ->
-          record_usage_error(provider, opts)
+        with {:ok, dispatch_result} <- safe_dispatch(provider, prompt_input, provider_call_opts),
+             {:ok, response} <- safe_process_response(provider, dispatch_result, response_format) do
+          record_usage(response, provider, opts)
+          {:ok, to_struct(response_module, response.structured)}
+        else
+          # A fenced/loose-JSON body (gpt-oss:20b wraps structured output in ```json)
+          # would otherwise hard-fail every caller — including the reflect agentic loop,
+          # which then aborts the whole reflect. Best-effort recover into the struct
+          # (same fix retain/consolidation already have via the same fix); unrecoverable
+          # errors (connection, non-JSON) fall through unchanged.
+          {:error, reason} = error ->
+            record_usage_error(provider, opts)
 
-          case StructuredRecovery.recover_struct(reason, response_module) do
-            {:ok, recovered} -> {:ok, recovered}
-            :error -> error
-          end
-      end
+            case StructuredRecovery.recover_struct(reason, response_module) do
+              {:ok, recovered} -> {:ok, recovered}
+              :error -> error
+            end
+        end
+      end)
     end
 
     # Every call is charged (Foresight.Usage.charge/1): written to the operation's
@@ -58,20 +59,107 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
     # :call] telemetry event, so background work no reply reports is still counted.
     # `:usage_role` names the pipeline stage (extract, consolidate, ...) so
     # consumers can attribute cost per stage.
+    # `:key_source` records whose key the call carried: "bank", "server", "caller"
+    # (a key the caller passed explicitly) or "none". It is set by
+    # with_key_check/3 from what the provider actually sends; a call that did not
+    # say records "server".
     defp record_usage(response, _provider, opts) do
-      Foresight.Usage.charge(Foresight.Usage.llm_entry(response, Keyword.get(opts, :usage_role)))
+      response
+      |> Foresight.Usage.llm_entry(Keyword.get(opts, :usage_role))
+      |> Map.put("key_source", key_source(opts))
+      |> Foresight.Usage.charge()
     end
 
     defp record_usage_error(provider, opts) do
-      Foresight.Usage.charge(
-        Foresight.Usage.llm_error_entry(provider, Keyword.get(opts, :usage_role))
-      )
+      provider
+      |> Foresight.Usage.llm_error_entry(Keyword.get(opts, :usage_role))
+      |> Map.put("key_source", key_source(opts))
+      |> Foresight.Usage.charge()
     end
+
+    defp key_source(opts), do: Keyword.get(opts, :key_source) || "server"
+
+    # The engine's provider options under the call's own. A nil the call sets (see
+    # Foresight.LLMs.BankLLM) blocks the engine's value; it is then dropped, so the
+    # provider applies its own default rather than receiving nil.
+    defp call_provider_opts(opts) do
+      config(:provider_opts, [])
+      |> Keyword.merge(Keyword.get(opts, :provider_opts) || [])
+      |> Enum.reject(fn {key, value} ->
+        key in [:base_url, :model, :api_key] and is_nil(value)
+      end)
+    end
+
+    # Which providers send a per-call `api_key`, which send no key at all, and
+    # which use only their own configured credential (everything else, including
+    # llm_core's Native router and Anthropic). A host can classify its own
+    # providers with `engine: [provider_key_modes: %{MyProvider => :per_call}]`.
+    @per_call_key_providers [:"Elixir.LlmCore.LLM.OpenAI", :"Elixir.LlmCore.LLM.Appliance"]
+    @keyless_providers [:"Elixir.LlmCore.LLM.Ollama"]
+
+    defp key_mode(provider) do
+      # A struct provider (llm_core's CLIProvider) is classified by its module.
+      provider = if is_struct(provider), do: provider.__struct__, else: provider
+      configured = config(:provider_key_modes, %{}) |> Map.new() |> Map.get(provider)
+
+      cond do
+        configured in [:per_call, :keyless] -> configured
+        provider in @per_call_key_providers -> :per_call
+        provider in @keyless_providers -> :keyless
+        true -> :own
+      end
+    end
+
+    # A bank's key must be what pays for its calls, and the server's credential
+    # must never go to an endpoint a bank chose. The options cannot guarantee
+    # either: a provider that gets no key falls back to its own credential
+    # (OPENAI_API_KEY, application config), and some providers ignore a per-call
+    # key altogether. So the call is refused before it is sent when the bank moved
+    # the endpoint without a key, or brought a key the provider would not use.
+    defp with_key_check(provider, opts, fun) do
+      case checked_key_source(provider, Keyword.get(opts, :key_source) || "server") do
+        {:ok, source} ->
+          fun.(Keyword.put(opts, :key_source, source))
+
+        {:error, message} ->
+          record_usage_error(provider, opts)
+          {:error, LlmError.new(:authentication, message: message, provider: provider)}
+      end
+    end
+
+    defp checked_key_source(provider, source) when source in ["bank", "none"] do
+      case {key_mode(provider), source} do
+        {:keyless, _source} ->
+          {:ok, "none"}
+
+        {:per_call, "bank"} ->
+          {:ok, "bank"}
+
+        {:per_call, "none"} ->
+          {:error,
+           "the bank sets its own LLM provider or base URL but no key; " <>
+             "the server's key is not sent to an endpoint the bank chose"}
+
+        {:own, _source} ->
+          {:error,
+           "#{inspect(provider)} uses only its own configured credential, so a bank's " <>
+             "own LLM settings cannot be honoured on it; use a provider that takes a " <>
+             "per-call key (openai, appliance) or ollama, or classify your provider " <>
+             "with engine provider_key_modes"}
+      end
+    end
+
+    # A caller's key on a provider that ignores per-call keys is not what pays: the
+    # provider's own credential is, so the entry says so.
+    defp checked_key_source(provider, "caller") do
+      if key_mode(provider) == :own, do: {:ok, "server"}, else: {:ok, "caller"}
+    end
+
+    defp checked_key_source(_provider, source), do: {:ok, source}
 
     @impl true
     def complete_json_schema(prompt, messages, schema, opts) when is_map(schema) do
-      provider_opts =
-        Keyword.merge(config(:provider_opts, []), Keyword.get(opts, :provider_opts, []))
+      provider_opts = call_provider_opts(opts)
 
       {provider, provider_opts} =
         resolve_provider_and_opts(
@@ -80,25 +168,26 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
           {:json_schema, schema}
         )
 
-      prompt_input = if messages == [], do: prompt_messages(prompt), else: messages
-      response_format = {:json_schema, schema}
-      provider_call_opts = Keyword.put(provider_opts, :response_format, response_format)
+      with_key_check(provider, opts, fn opts ->
+        prompt_input = if messages == [], do: prompt_messages(prompt), else: messages
+        response_format = {:json_schema, schema}
+        provider_call_opts = Keyword.put(provider_opts, :response_format, response_format)
 
-      with {:ok, dispatch_result} <- safe_dispatch(provider, prompt_input, provider_call_opts),
-           {:ok, response} <- safe_process_response(provider, dispatch_result, response_format) do
-        record_usage(response, provider, opts)
-        {:ok, response.structured}
-      else
-        {:error, _reason} = error ->
-          record_usage_error(provider, opts)
-          error
-      end
+        with {:ok, dispatch_result} <- safe_dispatch(provider, prompt_input, provider_call_opts),
+             {:ok, response} <- safe_process_response(provider, dispatch_result, response_format) do
+          record_usage(response, provider, opts)
+          {:ok, response.structured}
+        else
+          {:error, _reason} = error ->
+            record_usage_error(provider, opts)
+            error
+        end
+      end)
     end
 
     @impl true
     def complete_with_tools(messages, opts) do
-      provider_opts =
-        Keyword.merge(config(:provider_opts, []), Keyword.get(opts, :provider_opts, []))
+      provider_opts = call_provider_opts(opts)
 
       # No response_format for tool-calling — keeps the real (OpenAI/Ollama)
       # provider instead of redirecting local base URLs to the structured-output
@@ -110,35 +199,36 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
           nil
         )
 
-      provider_call_opts =
-        provider_opts
-        |> Keyword.put(:tools, Keyword.get(opts, :tools, []))
-        |> maybe_put_opt(:tool_choice, opts[:tool_choice])
-        |> maybe_put_opt(:max_tokens, opts[:max_tokens])
+      with_key_check(provider, opts, fn opts ->
+        provider_call_opts =
+          provider_opts
+          |> Keyword.put(:tools, Keyword.get(opts, :tools, []))
+          |> maybe_put_opt(:tool_choice, opts[:tool_choice])
+          |> maybe_put_opt(:max_tokens, opts[:max_tokens])
 
-      # Charged like the structured calls: reflect's agentic loop runs on this one,
-      # and its tokens must reach the ledger and the usage event too.
-      case safe_dispatch(provider, messages, provider_call_opts) do
-        {:ok, {:ok, %LlmCore.LLM.Response{} = response}} ->
-          record_usage(response, provider, opts)
-          {:ok, response}
+        # Charged like the structured calls: reflect's agentic loop runs on this one,
+        # and its tokens must reach the ledger and the usage event too.
+        case safe_dispatch(provider, messages, provider_call_opts) do
+          {:ok, {:ok, %LlmCore.LLM.Response{} = response}} ->
+            record_usage(response, provider, opts)
+            {:ok, response}
 
-        {:ok, {:error, error}} ->
-          record_usage_error(provider, opts)
-          {:error, error}
+          {:ok, {:error, error}} ->
+            record_usage_error(provider, opts)
+            {:error, error}
 
-        {:error, error} ->
-          record_usage_error(provider, opts)
-          {:error, error}
-      end
+          {:error, error} ->
+            record_usage_error(provider, opts)
+            {:error, error}
+        end
+      end)
     end
 
     defp maybe_put_opt(opts, _key, nil), do: opts
     defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
 
     def max_context_tokens(opts \\ []) do
-      provider_opts =
-        Keyword.merge(config(:provider_opts, []), Keyword.get(opts, :provider_opts, []))
+      provider_opts = call_provider_opts(opts)
 
       {provider, provider_opts} =
         resolve_provider_and_opts(
@@ -153,8 +243,7 @@ if Code.ensure_loaded?(LlmCore.LLM.Response) do
     end
 
     def prompt_budget_tokens(opts \\ []) do
-      provider_opts =
-        Keyword.merge(config(:provider_opts, []), Keyword.get(opts, :provider_opts, []))
+      provider_opts = call_provider_opts(opts)
 
       {provider, provider_opts} =
         resolve_provider_and_opts(

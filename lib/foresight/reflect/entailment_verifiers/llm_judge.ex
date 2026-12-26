@@ -149,7 +149,7 @@ defmodule Foresight.Reflect.EntailmentVerifiers.LLMJudge do
       |> put_default(:max_tokens, @max_tokens)
 
     opts
-    |> Keyword.take([:provider, :sleep_ms])
+    |> Keyword.take([:provider, :sleep_ms, :key_source])
     |> Keyword.put(:provider_opts, provider_opts)
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end

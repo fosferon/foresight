@@ -399,7 +399,7 @@ defmodule Foresight.Retain.FactExtraction do
       |> put_default(:max_tokens, @extraction_max_tokens)
 
     opts
-    |> Keyword.take([:provider, :sleep_ms])
+    |> Keyword.take([:provider, :sleep_ms, :key_source])
     |> Keyword.put(:provider_opts, provider_opts)
     |> Keyword.put(:usage_role, :extract)
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)

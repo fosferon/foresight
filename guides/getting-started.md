@@ -178,6 +178,34 @@ it under `"usage"`, and `"background"` for work no reply reports. Meter from the
 event alone, or from replies plus the `"background"` events, never both in full,
 or request calls are counted twice.
 
+### A bank's own LLM key
+
+A host that bills each tenant on its own key sets it on the tenant's banks:
+
+```elixir
+Foresight.update_bank_config(ctx, "notes", %{"llm_api_key" => tenant_key})
+```
+
+Every LLM call the bank causes then carries that key: retain's extraction,
+consolidation, reflect and its answer check. `llm_provider`, `llm_model` and
+`llm_base_url` move the bank to another provider or endpoint, and per-role
+variants (`llm_extract_*` for extraction and consolidation, `llm_reflect_*`,
+`llm_judge_*`) override the generic ones.
+
+Two rules keep the bill honest, and both refuse the call (an `:authentication`
+error) rather than run it on the wrong key:
+
+- **The server's credential never goes to an endpoint a bank chose.** A bank that
+  sets its own provider or base URL must also set a key.
+- **A bank's key needs a provider that sends it.** OpenAI-compatible and
+  Appliance providers take a per-call key; llm_core's default Native router and
+  Anthropic use only their own configured credential, so a bank key cannot be
+  honoured on them. Ollama sends no key and runs either way. Classify a provider
+  of your own with `engine: [provider_key_modes: %{MyProvider => :per_call}]`.
+
+Each usage entry's `"key_source"` (`"bank"`, `"server"`, `"caller"` or `"none"`)
+records whose key the call carried.
+
 ### The one trap
 
 **`embedder` and `reranker` live under `engine:`.** Set them at the top level and

@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.2] — 2026-12-25
+## [0.5.2] — 2026-12-26
 
 ### Added
 
@@ -16,8 +16,45 @@ All notable changes to this project are documented here. This project adheres to
   event name; the getting-started guide shows how to attach.
 - Consolidation results and their audit rows carry `"usage"`, like retain and
   recall results.
+- Each LLM usage entry records whose key the call carried: `"key_source"` is
+  `"bank"`, `"server"`, `"caller"` (a key passed explicitly in the call's
+  options) or `"none"` (the provider sends no key, such as Ollama).
+- `engine: [provider_key_modes: %{MyProvider => :per_call | :keyless}]` tells
+  Foresight how a provider of your own handles keys (see below). The built-in
+  classification: OpenAI and Appliance send a per-call key, Ollama sends none,
+  every other provider (llm_core's Native router, Anthropic) uses only its own
+  configured credential.
+
+### Changed
+
+- A bank's own LLM settings now win over provider options a caller passes
+  explicitly to reflect, as they already won over the server's configuration.
+  Before, a caller's `provider_opts` were merged on top, so a caller's key could
+  be sent to a base URL the bank had set.
+- A bank that names its own `llm_provider` no longer inherits the server's base
+  URL, model or key; it gets its own `llm_base_url` and `llm_model` if it sets
+  them, and that provider's defaults otherwise.
 
 ### Fixed
+
+- A bank's own LLM settings (`llm_api_key` and the other `llm_*` fields) now
+  reach every LLM call the bank causes. Before, only reflect used them: retain's
+  fact and entity extraction and consolidation always ran on the server's
+  settings, so a host giving each tenant its own key had those calls billed to
+  the server's key, or failing when the server had none. Extraction, entity
+  extraction and consolidation use the bank's `llm_extract_*` settings, then its
+  generic ones. Reflect's tool-calling loop and its answer check (`llm_judge_*`)
+  follow the same rule.
+- The server's credential is no longer used for an endpoint a bank chose. A bank
+  that sets its own provider or base URL without a key used to be sent the
+  server's key, or, through llm_core's fallback, the key in the service
+  environment (`OPENAI_API_KEY`). Such a call is now refused before it is sent,
+  with an `:authentication` error and a usage entry with status `"error"`,
+  unless the provider sends no key at all.
+- A bank's key on a provider that ignores per-call keys (the default Native
+  router, Anthropic) is refused the same way, instead of running the call on the
+  server's credential while the bank's key appears to pay. To use a bank's own
+  key, configure a provider that takes one per call.
 
 - Consolidation's merge calls were not counted anywhere: no ledger was open in
   the job that ran them, so their token counts were dropped.

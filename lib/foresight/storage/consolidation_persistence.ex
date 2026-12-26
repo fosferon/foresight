@@ -524,6 +524,7 @@ defmodule Foresight.Storage.ConsolidationPersistence do
       provider: Keyword.get(opts, :provider),
       provider_opts: provider_opts,
       sleep_ms: Keyword.get(opts, :sleep_ms),
+      key_source: Keyword.get(opts, :key_source),
       usage_role: :consolidate
     ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)

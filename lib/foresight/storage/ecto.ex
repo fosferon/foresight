@@ -18,6 +18,7 @@ defmodule Foresight.Storage.Ecto do
   alias Foresight.Entities.Resolution
   alias Foresight.EntityExtractor
   alias Foresight.Error
+  alias Foresight.LLMs.BankLLM
   alias Foresight.Evals.Labeling.CandidatePool
   alias Foresight.Recall.SemanticFloor
   alias Foresight.Reflect.EntailmentGate
@@ -103,10 +104,29 @@ defmodule Foresight.Storage.Ecto do
     # units and entity names) is recorded and reported under "usage".
     Foresight.Usage.start()
 
-    # Atomic-fact extraction runs BEFORE with_tenant_scope: it needs the
-    # LLM only, no tenant DB access, so it must not hold a scoped connection during
-    # the (potentially multi-second) extraction call. Gated off by default — a nil
-    # mode is passthrough, preserving the historical one-item-per-input behaviour.
+    repo_opts = tenant_repo_opts(ctx)
+    runtime_cfg = runtime_config(opts)
+
+    # The bank's runtime config (which may carry an embedding-profile override and
+    # the bank's own LLM settings) is the only state the preparation phase needs
+    # from the database, so it gets its own short scope. In Mode C a scope is a
+    # checked-out connection, and the pool's checkout timeout counts everything run
+    # inside it: fact extraction, entity extraction and every embedding call below
+    # must happen with no connection held. It is read before fact extraction so
+    # extraction runs on the bank's own key when it has one.
+    {resolved_runtime_config, runtime_config_ms} =
+      with_tenant_scope(ctx, repo, opts, fn ->
+        timed_ms(fn ->
+          resolve_runtime_bank_config(repo, ctx, repo_opts, runtime_cfg).config
+        end)
+      end)
+
+    opts = Keyword.put(opts, :resolved_runtime_config, resolved_runtime_config)
+
+    # Atomic-fact extraction needs the LLM only, no tenant DB access, so it runs
+    # outside any scope during the (potentially multi-second) extraction call.
+    # Gated off by default — a nil mode is passthrough, preserving the historical
+    # one-item-per-input behaviour.
     {{extracted_items, extraction_stats}, extraction_ms} =
       timed_ms(fn ->
         items
@@ -115,21 +135,7 @@ defmodule Foresight.Storage.Ecto do
       end)
 
     embedder = Keyword.fetch!(opts, :embedder)
-    repo_opts = tenant_repo_opts(ctx)
     started_at = now()
-    runtime_cfg = runtime_config(opts)
-
-    # The bank's runtime config (which may carry an embedding-profile override) is
-    # the only state the preparation phase needs from the database, so it gets its
-    # own short scope. In Mode C a scope is a checked-out connection, and the
-    # pool's checkout timeout counts everything run inside it: entity extraction
-    # and every embedding call below must happen with no connection held.
-    {resolved_runtime_config, runtime_config_ms} =
-      with_tenant_scope(ctx, repo, opts, fn ->
-        timed_ms(fn ->
-          resolve_runtime_bank_config(repo, ctx, repo_opts, runtime_cfg).config
-        end)
-      end)
 
     with {{:ok, profile}, embedding_profile_ms} <-
            timed_ms(fn ->
@@ -1468,10 +1474,10 @@ defmodule Foresight.Storage.Ecto do
       entailment_nli_threshold: Application.get_env(:foresight, :entailment_nli_threshold, 0.5),
       entailment_serving_name:
         get_in(Application.get_env(:foresight, :ml, []), [:entailment_serving_name]),
-      llm: Keyword.get(opts, :llm),
-      provider: Keyword.get(opts, :provider),
-      provider_opts: Keyword.get(opts, :provider_opts)
+      llm: Keyword.get(opts, :llm)
     ]
+    |> Keyword.merge(llm_call_opts(Keyword.put(opts, :llm_role, :judge)))
+    |> Keyword.delete(:sleep_ms)
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end
 
@@ -1637,9 +1643,9 @@ defmodule Foresight.Storage.Ecto do
     map |> Enum.reject(fn {_key, value} -> is_nil(value) end) |> Map.new()
   end
 
-  defp reflect_agent_llm_opts(opts) do
-    Keyword.take(opts, [:provider, :provider_opts, :sleep_ms])
-  end
+  # The agentic loop takes the same LLM settings as every other reflect call,
+  # the bank's own included.
+  defp reflect_agent_llm_opts(opts), do: llm_call_opts(opts)
 
   defp reflect_synthesize(
          llm,
@@ -2985,6 +2991,7 @@ defmodule Foresight.Storage.Ecto do
   defp do_consolidate(ctx, payload, opts) do
     repo = Keyword.fetch!(opts, :repo)
     scope = fn fun -> with_tenant_scope(ctx, repo, opts, fun) end
+    opts = consolidation_llm_opts(ctx, repo, opts)
 
     # Consolidation's LLM merge and observation embeddings run in Phase A, which
     # must not sit inside one long tenant scope in Mode C: each database read gets
@@ -4928,6 +4935,8 @@ defmodule Foresight.Storage.Ecto do
   # is nil by default → passthrough; the engine (or an eval) opts in explicitly.
   # The extraction LLM is the engine `:llm` handle, same as consolidation/reflect.
   defp retain_extraction_opts(opts) do
+    llm = retain_extraction_llm(opts)
+
     # Reject nil values: LlmCore reads provider/provider_opts from the engine
     # config and merges passed opts on top, so a nil provider_opts here would
     # crash its Keyword.merge. Omitting the key lets the engine config supply it.
@@ -4938,15 +4947,24 @@ defmodule Foresight.Storage.Ecto do
       custom_instructions: Keyword.get(opts, :retain_extraction_instructions),
       deadline_ms: Keyword.get(opts, :retain_extraction_deadline_ms),
       max_concurrency: Keyword.get(opts, :retain_extraction_concurrency),
-      provider: Keyword.get(opts, :provider),
-      # Extraction may use a different model than the reader/reflect LLM (it needs
-      # clean structured-JSON output, which not every tool-calling model gives).
-      # An explicit override wins; otherwise fall back to the engine provider_opts.
-      provider_opts:
-        Keyword.get(opts, :retain_extraction_provider_opts) ||
-          Keyword.get(opts, :provider_opts)
+      provider: llm.provider,
+      provider_opts: llm.provider_opts,
+      key_source: llm.key_source
     ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+  end
+
+  # Extraction may use a different model than the reader/reflect LLM (it needs
+  # clean structured-JSON output, which not every tool-calling model gives): the
+  # server's extraction settings win over its general ones, and the bank's own
+  # settings win over both.
+  defp retain_extraction_llm(opts) do
+    BankLLM.resolve(
+      Keyword.get(opts, :resolved_runtime_config),
+      :extract,
+      Keyword.get(opts, :provider),
+      Keyword.get(opts, :retain_extraction_provider_opts) || Keyword.get(opts, :provider_opts)
+    )
   end
 
   defp extract_retain_item(%{"content" => content} = item) when is_binary(content) do
@@ -5313,8 +5331,28 @@ defmodule Foresight.Storage.Ecto do
   # The subset of retain opts an extractor's optional `extract/2` may need (the LLM
   # extractor needs the `:llm` handle + provider hints). Passed through to
   # `EntityExtractor.run/3`; ignored by the pure `Simple.extract/1`.
-  defp extractor_opts(opts),
-    do: Keyword.take(opts, [:llm, :provider, :provider_opts, :sleep_ms])
+  defp extractor_opts(opts) do
+    llm =
+      BankLLM.resolve(
+        Keyword.get(opts, :resolved_runtime_config),
+        :entity,
+        Keyword.get(opts, :provider),
+        Keyword.get(opts, :provider_opts)
+      )
+
+    opts
+    |> Keyword.take([:llm, :sleep_ms])
+    |> Keyword.merge(
+      provider: llm.provider,
+      provider_opts: llm.provider_opts,
+      key_source: llm.key_source
+    )
+    |> Enum.reject(fn
+      {_k, nil} -> true
+      {:provider_opts, []} -> true
+      _other -> false
+    end)
+  end
 
   @default_entity_type "CONCEPT"
 
@@ -6721,42 +6759,6 @@ defmodule Foresight.Storage.Ecto do
     |> maybe_put_patch("empathy", runtime_config["disposition_empathy"])
   end
 
-  defp runtime_llm_provider(runtime_config, role) do
-    runtime_config[role_provider_key(role)] || runtime_config["llm_provider"]
-  end
-
-  defp runtime_llm_provider_opts(runtime_config, role) do
-    []
-    |> maybe_keyword_put(
-      :model,
-      runtime_config[role_model_key(role)] || runtime_config["llm_model"]
-    )
-    |> maybe_keyword_put(
-      :base_url,
-      runtime_config[role_base_url_key(role)] || runtime_config["llm_base_url"]
-    )
-    |> maybe_keyword_put(
-      :api_key,
-      runtime_config[role_api_key_key(role)] || runtime_config["llm_api_key"]
-    )
-  end
-
-  defp role_provider_key(:extract), do: "llm_extract_provider"
-  defp role_provider_key(:judge), do: "llm_judge_provider"
-  defp role_provider_key(_role), do: "llm_reflect_provider"
-
-  defp role_model_key(:extract), do: "llm_extract_model"
-  defp role_model_key(:judge), do: "llm_judge_model"
-  defp role_model_key(_role), do: "llm_reflect_model"
-
-  defp role_base_url_key(:extract), do: "llm_extract_base_url"
-  defp role_base_url_key(:judge), do: "llm_judge_base_url"
-  defp role_base_url_key(_role), do: "llm_reflect_base_url"
-
-  defp role_api_key_key(:extract), do: "llm_extract_api_key"
-  defp role_api_key_key(:judge), do: "llm_judge_api_key"
-  defp role_api_key_key(_role), do: "llm_reflect_api_key"
-
   defp maybe_filter_clear_fact_type(query, nil), do: query
 
   defp maybe_filter_clear_fact_type(query, fact_type),
@@ -6764,9 +6766,6 @@ defmodule Foresight.Storage.Ecto do
 
   defp maybe_put_patch(map, _key, nil), do: map
   defp maybe_put_patch(map, key, value), do: Map.put(map, key, value)
-
-  defp maybe_keyword_put(keyword, _key, nil), do: keyword
-  defp maybe_keyword_put(keyword, key, value), do: Keyword.put(keyword, key, value)
 
   defp memory_unit_to_response(memory_unit) do
     %{
@@ -11294,27 +11293,64 @@ defmodule Foresight.Storage.Ecto do
     end)
   end
 
+  # Every reflect-side LLM call takes the bank's own LLM settings for its role
+  # (Foresight.LLMs.BankLLM). A provider and options the caller passed explicitly
+  # stand where the server's would: the bank's settings win over them, so a
+  # caller's key never reaches an endpoint the bank chose. A caller's key that
+  # does apply is recorded as "caller".
   defp llm_call_opts(opts) do
-    runtime_config = Keyword.get(opts, :resolved_runtime_config, %{})
     role = Keyword.get(opts, :llm_role, :reflect)
+    explicit = Keyword.get(opts, :provider_opts) || []
 
-    provider_opts =
-      runtime_config
-      |> runtime_llm_provider_opts(role)
-      |> Keyword.merge(Keyword.get(opts, :provider_opts, []))
+    llm =
+      BankLLM.resolve(
+        Keyword.get(opts, :resolved_runtime_config),
+        role,
+        Keyword.get(opts, :provider),
+        explicit
+      )
+
+    key_source =
+      if llm.key_source == "server" and Keyword.has_key?(explicit, :api_key),
+        do: "caller",
+        else: llm.key_source
 
     opts
     |> Keyword.take([:sleep_ms])
-    |> Keyword.put(
-      :provider,
-      Keyword.get(opts, :provider) || runtime_llm_provider(runtime_config, role)
-    )
-    |> Keyword.put(:provider_opts, provider_opts)
+    |> Keyword.put(:provider, llm.provider)
+    |> Keyword.put(:provider_opts, llm.provider_opts)
+    |> Keyword.put(:key_source, key_source)
     |> Enum.reject(fn
       {:provider, nil} -> true
       {:provider_opts, []} -> true
       _other -> false
     end)
+  end
+
+  # Consolidation's merge calls take the bank's own LLM settings over the server's
+  # consolidation settings. Every payload reaching here runs inline
+  # (Consolidation.consolidate/4 has no queueing clause), and a queued job keeps
+  # only AsyncOptions' rls flag, so the key never travels with a job. A caller that
+  # already resolved the bank's config (reflect) passes it, saving the read.
+  defp consolidation_llm_opts(ctx, repo, opts) do
+    config =
+      Keyword.get(opts, :resolved_runtime_config) ||
+        with_tenant_scope(ctx, repo, opts, fn ->
+          resolve_runtime_bank_config(repo, ctx, tenant_repo_opts(ctx), runtime_config(opts)).config
+        end)
+
+    llm =
+      BankLLM.resolve(
+        config,
+        :consolidate,
+        Keyword.get(opts, :provider),
+        Keyword.get(opts, :consolidation_provider_opts) || Keyword.get(opts, :provider_opts)
+      )
+
+    opts
+    |> Keyword.put(:consolidation_provider_opts, llm.provider_opts)
+    |> Keyword.put(:provider, llm.provider)
+    |> Keyword.put(:key_source, llm.key_source)
   end
 
   defp consolidation_payload(payload) do
