@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] — unreleased
+
+### Fixed
+
+- Background jobs now run with the engine's settings, exactly as a synchronous
+  call does. An async retain (`"async" => true`) used to run without the
+  engine's `retain_extraction_mode`, so it made no extraction call and stored
+  each item as it came; it now extracts atomic facts like a synchronous retain.
+  Consolidation run by a job (including auto-consolidation after a retain) now
+  gets `consolidation_provider_opts` and `sleep_ms`, a mental-model refresh run
+  by a job gets the `reflect_*` settings, and all three use the engine's
+  `oban_name` when they enqueue follow-up work.
+
+### Changed
+
+- With no `llm:` in the engine config, the retain and mental-model refresh jobs
+  now default to `Foresight.LLMs.Noop`, as synchronous calls always have,
+  instead of `Foresight.LLMs.LlmCore`.
+
 ## [0.5.2] — 2026-12-26
 
 ### Added

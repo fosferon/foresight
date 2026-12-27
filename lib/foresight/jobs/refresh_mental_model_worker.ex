@@ -6,6 +6,7 @@ defmodule Foresight.Jobs.RefreshMentalModelWorker do
   use Oban.Worker, queue: :foresight_refresh_mental_model, max_attempts: 5
 
   alias Foresight.AsyncOptions
+  alias Foresight.Backend.Store
   alias Foresight.Context
   alias Foresight.TenantScope
   alias Oban.Job
@@ -29,25 +30,16 @@ defmodule Foresight.Jobs.RefreshMentalModelWorker do
          args: %{"context" => context_map, "payload" => payload} = args
        }) do
     ctx = context_from_map(context_map)
-    storage = Foresight.Config.get(:engine, :storage, Foresight.Storage.Ecto)
-    repo = Foresight.Config.get(:engine, :repo, Foresight.Repo)
-    embedder = Foresight.Config.get(:engine, :embedder, Foresight.Embedders.Noop)
-    reranker = Foresight.Config.get(:engine, :reranker, Foresight.Rerankers.Passthrough)
-    llm = Foresight.Config.get(:engine, :llm, Foresight.LLMs.LlmCore)
-    queue = Foresight.Config.get(:engine, :queue, Foresight.AsyncQueues.Oban)
+    storage = Store.engine_storage()
+    opts = Store.engine_opts(AsyncOptions.restore(args, []))
+    repo = Keyword.fetch!(opts, :repo)
 
     with :ok <- TenantScope.validate_context(ctx, Map.get(args, "tenant_scope")),
          {:ok, result} <-
            storage.refresh_mental_model_operation(
              ctx,
              payload,
-             AsyncOptions.restore(args,
-               repo: repo,
-               embedder: embedder,
-               reranker: reranker,
-               llm: llm,
-               queue: queue
-             )
+             opts
            ) do
       # Best-effort meta write: a 0-row update must not trigger an Oban retry of an
       # already-committed refresh. See RetainWorker for the rationale.

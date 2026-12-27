@@ -282,6 +282,18 @@ defmodule Foresight.Backend.Store do
   def clear_memory_observations(%Context{} = ctx, bank_id, memory_id, opts),
     do: storage().clear_memory_observations(ctx, bank_id, memory_id, merge_opts(opts))
 
+  @doc false
+  # The options a background job runs its operation with: the engine's settings,
+  # exactly as a synchronous call gets them, under `opts`. A job carries only
+  # serialisable options in its args (`Foresight.AsyncOptions`), so it rebuilds the
+  # rest here rather than from a hand-picked subset of the engine config.
+  @spec engine_opts(keyword()) :: keyword()
+  def engine_opts(opts \\ []) when is_list(opts), do: merge_opts(opts)
+
+  @doc false
+  @spec engine_storage() :: module()
+  def engine_storage, do: storage()
+
   defp storage do
     engine_config().storage
   end

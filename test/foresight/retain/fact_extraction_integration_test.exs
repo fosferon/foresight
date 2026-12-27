@@ -176,6 +176,42 @@ defmodule Foresight.Retain.FactExtractionIntegrationTest do
     assert is_nil(convo.occurred_start)
   end
 
+  test "an async retain, run by its job, extracts with the engine's extraction mode" do
+    put_engine(SplittingLLM, "concise")
+    ctx = %Context{tenant_id: "fx-async-tenant", mode: :mode_a, bank: "fx-async-bank"}
+
+    # The job's args as an async retain enqueues them: the context and the payload,
+    # and none of the engine's settings.
+    job = %Oban.Job{
+      args: %{
+        "context" => %{
+          "tenant_id" => ctx.tenant_id,
+          "mode" => "mode_a",
+          "bank" => ctx.bank
+        },
+        "payload" => %{
+          "async" => true,
+          "items" => [
+            %{
+              "content" =>
+                "user: I signed up for Spanish and pottery this month.\nassistant: nice! evenings?",
+              "context" => "chat"
+            }
+          ]
+        }
+      }
+    }
+
+    assert :ok = Foresight.Jobs.RetainWorker.perform(job)
+
+    contents =
+      Foresight.Repo.all(from(u in MemoryUnit, where: u.bank_id == ^ctx.bank, select: u.content))
+
+    assert length(contents) == 3
+    assert "User prefers evening classes | Involving: user" in contents
+    refute Enum.any?(contents, &String.contains?(&1, "I signed up for Spanish and pottery"))
+  end
+
   test "retain extraction and consolidation run on the bank's own key" do
     Application.put_env(:foresight, :key_capture_pid, self())
     on_exit(fn -> Application.delete_env(:foresight, :key_capture_pid) end)

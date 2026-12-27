@@ -6,6 +6,7 @@ defmodule Foresight.Jobs.RetainWorker do
   use Oban.Worker, queue: :foresight_retain, max_attempts: 5
 
   alias Foresight.AsyncOptions
+  alias Foresight.Backend.Store
   alias Foresight.Context
   alias Foresight.TenantScope
   alias Oban.Job
@@ -29,23 +30,16 @@ defmodule Foresight.Jobs.RetainWorker do
          args: %{"context" => context_map, "payload" => payload} = args
        }) do
     ctx = context_from_map(context_map)
-    storage = Foresight.Config.get(:engine, :storage, Foresight.Storage.Ecto)
-    repo = Foresight.Config.get(:engine, :repo, Foresight.Repo)
-    embedder = Foresight.Config.get(:engine, :embedder, Foresight.Embedders.Noop)
-    llm = Foresight.Config.get(:engine, :llm, Foresight.LLMs.LlmCore)
-    queue = Foresight.Config.get(:engine, :queue, Foresight.AsyncQueues.Oban)
+    storage = Store.engine_storage()
+    opts = Store.engine_opts(AsyncOptions.restore(args, []))
+    repo = Keyword.fetch!(opts, :repo)
 
     with :ok <- TenantScope.validate_context(ctx, Map.get(args, "tenant_scope")),
          {:ok, result} <-
            storage.retain(
              ctx,
              Map.put(payload, "async", false),
-             AsyncOptions.restore(args,
-               repo: repo,
-               embedder: embedder,
-               llm: llm,
-               queue: queue
-             )
+             opts
            ) do
       # The retain has committed. Recording the operation-result meta is best-effort:
       # if it writes 0 rows (job pruned, replica lag) we must NOT return an error,
