@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.3] — unreleased
+## [0.5.3] — 2026-12-28
 
 ### Fixed
 
@@ -16,15 +16,15 @@ All notable changes to this project are documented here. This project adheres to
   by a job gets the `reflect_*` settings, and all three use the engine's
   `oban_name` when they enqueue follow-up work.
 - With no `oban_name` in the engine config, the engine now uses the top-level
-  `config :foresight, oban_name: ...` when it is set, rather than
-  `Foresight.Oban`. Synchronous calls and jobs now enqueue on the same Oban
+  `config :foresight, oban_name: ...` when it is set, rather than the library's
+  own Oban instance. Synchronous calls and jobs now enqueue on the same Oban
   instance the queue adapter would pick for itself.
 
 ### Changed
 
 - With no `llm:` in the engine config, the retain and mental-model refresh jobs
-  now default to `Foresight.LLMs.Noop`, as synchronous calls always have,
-  instead of `Foresight.LLMs.LlmCore`.
+  now default to the Noop LLM adapter, as synchronous calls always have,
+  instead of the LlmCore adapter.
 
 ## [0.5.2] — 2026-12-26
 
