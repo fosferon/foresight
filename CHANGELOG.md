@@ -15,6 +15,10 @@ All notable changes to this project are documented here. This project adheres to
   gets `consolidation_provider_opts` and `sleep_ms`, a mental-model refresh run
   by a job gets the `reflect_*` settings, and all three use the engine's
   `oban_name` when they enqueue follow-up work.
+- With no `oban_name` in the engine config, the engine now uses the top-level
+  `config :foresight, oban_name: ...` when it is set, rather than
+  `Foresight.Oban`. Synchronous calls and jobs now enqueue on the same Oban
+  instance the queue adapter would pick for itself.
 
 ### Changed
 

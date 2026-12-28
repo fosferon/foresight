@@ -87,6 +87,24 @@ defmodule Foresight.Jobs.EngineOptionsTest do
     assert opts[:llm] == Foresight.LLMs.Noop
   end
 
+  test "with no oban_name in the engine, a job uses the top-level :oban_name" do
+    original = Application.get_env(:foresight, :oban_name)
+    engine = Application.get_env(:foresight, :engine)
+
+    Application.put_env(:foresight, :engine, Keyword.delete(engine, :oban_name))
+    Application.put_env(:foresight, :oban_name, :top_level_oban)
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:foresight, :oban_name, original),
+        else: Application.delete_env(:foresight, :oban_name)
+    end)
+
+    assert :ok = ConsolidateWorker.perform(job(%{}))
+    assert_received {:consolidate, opts}
+    assert opts[:oban_name] == :top_level_oban
+  end
+
   test "the job's own serialised options win over the engine's" do
     assert :ok =
              RetainWorker.perform(

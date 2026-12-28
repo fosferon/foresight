@@ -457,7 +457,9 @@ defmodule Foresight.Backend.Store do
       reranker: Foresight.Rerankers.Passthrough,
       llm: Foresight.LLMs.Noop,
       queue: Foresight.AsyncQueues.Oban,
-      oban_name: Foresight.Oban,
+      # The engine's `oban_name` wins; a host that set only the top-level
+      # `:foresight, :oban_name` keeps its Oban instance.
+      oban_name: Application.get_env(:foresight, :oban_name, Foresight.Oban),
       reranker_serving_name: Foresight.ML.RerankerServing,
       reflect_max_iterations: 10,
       reflect_min_grounding_count: 1,
