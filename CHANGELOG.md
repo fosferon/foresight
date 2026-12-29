@@ -3,6 +3,33 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] — Unreleased
+
+One new tenant migration ships, `20261229120000` (run
+`Foresight.Migrations.install/2` and re-provision or reconcile Mode C tenants as
+usual). A host that implements `Foresight.Backend` or `Foresight.Storage` itself
+adds the new `list_usage_log/3` callback.
+
+### Added
+
+- Foresight keeps its own durable usage log. Every chargeable call (LLM call or
+  remote embedding) is now also written as a row in a new `usage_log` table, so
+  the record no longer depends on a host listening to the
+  `[:foresight, :usage, :call]` event. Rows live where the bank lives, as
+  `audit_log` rows do: a Mode C tenant's banks log into that tenant's schema,
+  everything else (including calls made outside any scoped operation) into the
+  default schema. The rows are written by a writer process that
+  `Foresight.Supervisor` starts when the repo is enabled; it batches inserts,
+  writes outside the caller's transaction (an operation that rolls back still
+  logs the tokens it spent), flushes on a short interval and on shutdown, and
+  logs and drops a batch it cannot write. Without the writer (no repo, the Noop
+  backend) charging is unchanged.
+- `Foresight.list_usage_log/3` and `GET /v1/default/banks/:bank_id/usage-log`
+  list a bank's rows, newest first, filtered by `operation`, `origin`, `job`,
+  `start_date` and `end_date`, with `limit` and `offset`. The response carries
+  `"totals"` for the whole filtered set: input, output and total tokens over the
+  successful calls, the call count and the failed-call count.
+
 ## [0.5.3] — 2026-12-28
 
 ### Fixed

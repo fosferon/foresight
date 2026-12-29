@@ -178,6 +178,28 @@ it under `"usage"`, and `"background"` for work no reply reports. Meter from the
 event alone, or from replies plus the `"background"` events, never both in full,
 or request calls are counted twice.
 
+Foresight also keeps a durable usage log of its own, so nothing is lost when no
+host listens to the event. With the repo enabled, every chargeable call becomes a
+row in the `usage_log` table, written outside the operation's transaction (a
+retain that rolls back still logs the tokens it spent). Rows live where the bank
+lives, like the audit log: a Mode C tenant's banks log into that tenant's schema,
+everything else, including calls made outside any operation, into the default
+schema. Read a bank's log with totals:
+
+```elixir
+{:ok, %{"items" => rows, "totals" => totals}} =
+  Foresight.list_usage_log(ctx, %{"origin" => "background", "start_date" => "2026-12-01T00:00:00Z"})
+
+# totals: %{"input_tokens" => n, "output_tokens" => n, "total_tokens" => n,
+#           "calls" => n, "failed_calls" => n}
+```
+
+or over HTTP, `GET /v1/default/banks/:bank_id/usage-log` with the same filters
+(`operation`, `origin`, `job`, `start_date`, `end_date`, `limit`, `offset`).
+Token totals count successful calls only and cover the whole filtered set, not
+just the page. The log holds the same calls the event reports: a host that meters
+from the event must not also add the log's rows, or it counts every call twice.
+
 ### A bank's own LLM key
 
 A host that bills each tenant on its own key sets it on the tenant's banks:
