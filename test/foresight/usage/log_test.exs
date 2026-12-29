@@ -271,9 +271,13 @@ defmodule Foresight.Usage.LogTest do
              "failed_calls" => 1
            }
 
-    background = get_usage_log("metered", "origin=background&job=consolidate")
+    background = get_usage_log("metered", "origin=background")
     assert background["total"] == 1
     assert [%{"request_id" => "req-4", "job" => "consolidate"}] = background["items"]
+
+    by_job = get_usage_log("metered", "job=consolidate")
+    assert by_job["total"] == 1
+    assert by_job["totals"]["input_tokens"] == 40
 
     all = get_usage_log("metered", "")
     assert all["totals"]["calls"] == 4
@@ -282,6 +286,9 @@ defmodule Foresight.Usage.LogTest do
     future = get_usage_log("metered", "start_date=2999-01-01T00:00:00Z")
     assert future["total"] == 0
     assert future["totals"]["input_tokens"] == 0
+
+    past = get_usage_log("metered", "end_date=2000-01-01T00:00:00Z")
+    assert past["total"] == 0
   end
 
   defp get_usage_log(bank, query) do
