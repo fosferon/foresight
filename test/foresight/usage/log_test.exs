@@ -112,6 +112,19 @@ defmodule Foresight.Usage.LogTest do
     Enum.map(rows, &(columns |> Enum.zip(&1) |> Map.new()))
   end
 
+  test "a writer started under a host's own name still receives every charge" do
+    stop_supervised!({:usage_log, Usage.Log})
+    name = Module.concat(__MODULE__, HostWriter)
+    start_supervised!({Usage.Log, name: name, repo: UsageRepo, flush_interval_ms: 60_000})
+
+    Usage.operation(%Context{tenant_id: "t", mode: :mode_a, bank: "bank-named"}, "retain", fn ->
+      Usage.charge(entry(1))
+    end)
+
+    :ok = Usage.Log.flush(name)
+    assert [%{"bank_id" => "bank-named"}] = rows()
+  end
+
   test "a call charged inside a scoped operation is written with its scope and entry" do
     ctx = %Context{tenant_id: "tenant-a", mode: :mode_a, bank: "bank-a"}
 

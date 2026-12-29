@@ -39,9 +39,9 @@ defmodule Foresight.Usage.Log do
   Hand one normalized usage entry and the scope it was charged under to the
   writer named `name`. Always returns `:ok`, whether or not the writer runs.
   """
-  @spec log(map(), map() | nil, GenServer.server()) :: :ok
-  def log(entry, scope, name \\ @default_name) do
-    case whereis(name) do
+  @spec log(map(), map() | nil, GenServer.server() | nil) :: :ok
+  def log(entry, scope, name \\ nil) do
+    case whereis(name || writer()) do
       nil -> :ok
       pid -> GenServer.cast(pid, {:log, build(entry, scope || %{})})
     end
@@ -55,7 +55,12 @@ defmodule Foresight.Usage.Log do
 
   @doc "Write everything buffered now. For tests and orderly shutdown."
   @spec flush(GenServer.server()) :: :ok
-  def flush(name \\ @default_name), do: GenServer.call(name, :flush, 30_000)
+  def flush(name \\ nil), do: GenServer.call(name || writer(), :flush, 30_000)
+
+  # The name the running writer registered under: a host may start it under its
+  # own name (`runtime_names[:usage_log]`), and `charge/1` has no way to pass one.
+  @writer_key {__MODULE__, :writer}
+  defp writer, do: :persistent_term.get(@writer_key, @default_name)
 
   @doc false
   def child_spec(opts) do
@@ -77,8 +82,10 @@ defmodule Foresight.Usage.Log do
     # Trap exits so the supervisor's shutdown runs terminate/2 and the last
     # batch is written.
     Process.flag(:trap_exit, true)
+    :persistent_term.put(@writer_key, Keyword.get(opts, :name, @default_name))
 
     state = %{
+      name: Keyword.get(opts, :name, @default_name),
       repo: Keyword.fetch!(opts, :repo),
       flush_interval_ms: Keyword.get(opts, :flush_interval_ms, @default_flush_interval_ms),
       max_batch: Keyword.get(opts, :max_batch, @default_max_batch),
@@ -110,6 +117,10 @@ defmodule Foresight.Usage.Log do
   @impl true
   def terminate(_reason, state) do
     _ = write(state)
+
+    if :persistent_term.get(@writer_key, nil) == state.name,
+      do: :persistent_term.erase(@writer_key)
+
     :ok
   end
 
