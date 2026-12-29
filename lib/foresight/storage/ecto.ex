@@ -24,6 +24,7 @@ defmodule Foresight.Storage.Ecto do
   alias Foresight.Reflect.EntailmentGate
   alias Foresight.Reflect.EntailmentVerifiers.Noop, as: NoopVerifier
   alias Foresight.Schemas.AuditLog
+  alias Foresight.Schemas.UsageLog
   alias Foresight.Schemas.Bank
   alias Foresight.Schemas.Delivery
   alias Foresight.Schemas.Document
@@ -3867,6 +3868,76 @@ defmodule Foresight.Storage.Ecto do
            "limit" => limit,
            "offset" => offset,
            "items" => items
+         }}
+      end
+    end)
+  end
+
+  @impl true
+  def list_usage_log(ctx, params, opts) do
+    repo = Keyword.fetch!(opts, :repo)
+
+    with_tenant_scope(ctx, repo, opts, fn ->
+      repo_opts = tenant_repo_opts(ctx)
+      limit = Map.get(params, "limit", 50)
+      offset = normalize_offset(params)
+
+      with {:ok, _bank} <- fetch_bank(repo, ctx.bank, repo_opts) do
+        filtered_query =
+          from(usage in UsageLog, where: usage.bank_id == ^ctx.bank)
+          |> maybe_filter_usage_field(:operation, params["operation"])
+          |> maybe_filter_usage_field(:origin, params["origin"])
+          |> maybe_filter_usage_field(:job, params["job"])
+          |> maybe_filter_usage_occurred_at(:gte, params["start_date"])
+          |> maybe_filter_usage_occurred_at(:lt, params["end_date"])
+
+        # Totals cover the whole filtered set, not the page. Token sums count only
+        # successful calls, as Foresight.Usage.report/1 does.
+        [calls, failed_calls, input_tokens, output_tokens, total_tokens] =
+          filtered_query
+          |> select([usage], [
+            count(usage.id),
+            fragment("count(*) FILTER (WHERE ? IS DISTINCT FROM 'ok')", usage.status),
+            fragment(
+              "COALESCE(SUM(?) FILTER (WHERE ? = 'ok'), 0)::bigint",
+              usage.input_tokens,
+              usage.status
+            ),
+            fragment(
+              "COALESCE(SUM(?) FILTER (WHERE ? = 'ok'), 0)::bigint",
+              usage.output_tokens,
+              usage.status
+            ),
+            fragment(
+              "COALESCE(SUM(?) FILTER (WHERE ? = 'ok'), 0)::bigint",
+              usage.total_tokens,
+              usage.status
+            )
+          ])
+          |> repo.one(repo_opts)
+
+        items =
+          filtered_query
+          |> order_by([usage], desc: usage.occurred_at, desc: usage.id)
+          |> limit(^limit)
+          |> offset(^offset)
+          |> repo.all(repo_opts)
+          |> Enum.map(&usage_log_to_response/1)
+
+        {:ok,
+         %{
+           "bank_id" => ctx.bank,
+           "total" => calls,
+           "limit" => limit,
+           "offset" => offset,
+           "items" => items,
+           "totals" => %{
+             "input_tokens" => input_tokens,
+             "output_tokens" => output_tokens,
+             "total_tokens" => total_tokens,
+             "calls" => calls,
+             "failed_calls" => failed_calls
+           }
          }}
       end
     end)
@@ -15189,6 +15260,29 @@ defmodule Foresight.Storage.Ecto do
     end
   end
 
+  defp maybe_filter_usage_field(query, _field, value) when value in [nil, ""], do: query
+
+  defp maybe_filter_usage_field(query, field, value) when is_binary(value) do
+    from(usage in query, where: field(usage, ^field) == ^value)
+  end
+
+  defp maybe_filter_usage_field(query, _field, _value), do: query
+
+  defp maybe_filter_usage_occurred_at(query, _op, nil), do: query
+
+  defp maybe_filter_usage_occurred_at(query, :gte, %DateTime{} = at),
+    do: from(usage in query, where: usage.occurred_at >= ^at)
+
+  defp maybe_filter_usage_occurred_at(query, :lt, %DateTime{} = at),
+    do: from(usage in query, where: usage.occurred_at < ^at)
+
+  defp maybe_filter_usage_occurred_at(query, op, value) do
+    case parse_datetime(value) do
+      nil -> query
+      datetime -> maybe_filter_usage_occurred_at(query, op, datetime)
+    end
+  end
+
   defp maybe_filter_audit_action(query, nil), do: query
   defp maybe_filter_audit_action(query, ""), do: query
 
@@ -16935,6 +17029,30 @@ defmodule Foresight.Storage.Ecto do
 
   defp format_datetime(nil), do: nil
   defp format_datetime(%DateTime{} = datetime), do: DateTime.to_iso8601(datetime)
+
+  defp usage_log_to_response(%UsageLog{} = usage) do
+    %{
+      "id" => usage.id,
+      "occurred_at" => format_datetime(usage.occurred_at),
+      "bank_id" => usage.bank_id,
+      "tenant_id" => usage.tenant_id,
+      "operation" => usage.operation,
+      "origin" => usage.origin,
+      "job" => usage.job,
+      "mode" => usage.mode,
+      "kind" => usage.kind,
+      "role" => usage.role,
+      "provider" => usage.provider,
+      "model" => usage.model,
+      "input_tokens" => usage.input_tokens,
+      "output_tokens" => usage.output_tokens,
+      "total_tokens" => usage.total_tokens,
+      "key_source" => usage.key_source,
+      "request_id" => usage.request_id,
+      "status" => usage.status,
+      "entry" => usage.entry || %{}
+    }
+  end
 
   defp audit_log_to_response(%AuditLog{} = audit_log) do
     %{

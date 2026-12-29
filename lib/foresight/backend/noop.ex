@@ -180,6 +180,9 @@ defmodule Foresight.Backend.Noop do
   def audit_log_stats(_ctx, _params, _opts), do: Foresight.not_implemented("audit_log_stats")
 
   @impl true
+  def list_usage_log(_ctx, _params, _opts), do: Foresight.not_implemented("list_usage_log")
+
+  @impl true
   def update_document(_ctx, _bank_id, _document_id, _attrs, _opts),
     do: Foresight.not_implemented("update_document")
 

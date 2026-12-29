@@ -36,7 +36,8 @@ defmodule Foresight.Migrations.Manifest do
     "20260723120000_scope_labeled_pairs_unique_index_to_bank.exs" => :tenant,
     "20260813020000_reclassify_agent_graded_labeled_pairs.exs" => :public_data,
     "20261012120000_add_embedding_3072_halfvec_to_memory_units.exs" => :tenant,
-    "20261012121000_create_mental_model_embeddings.exs" => :tenant
+    "20261012121000_create_mental_model_embeddings.exs" => :tenant,
+    "20261229120000_create_usage_log.exs" => :tenant
   }
 
   @typedoc "A packaged migration's installation target."

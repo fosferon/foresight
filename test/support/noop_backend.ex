@@ -206,6 +206,9 @@ defmodule Foresight.TestSupport.NoopBackend do
   def audit_log_stats(_ctx, params, _opts), do: {:ok, %{op: :audit_log_stats, params: params}}
 
   @impl true
+  def list_usage_log(_ctx, params, _opts), do: {:ok, %{op: :list_usage_log, params: params}}
+
+  @impl true
   def update_document(_ctx, bank_id, document_id, attrs, _opts),
     do: {:ok, %{op: :update_document, bank_id: bank_id, id: document_id, attrs: attrs}}
 

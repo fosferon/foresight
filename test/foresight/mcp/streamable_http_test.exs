@@ -101,6 +101,7 @@ defmodule Foresight.MCP.StreamableHTTPTest do
 
     defdelegate list_audit_logs(ctx, params, opts), to: Foresight.TestSupport.NoopBackend
     defdelegate audit_log_stats(ctx, params, opts), to: Foresight.TestSupport.NoopBackend
+    defdelegate list_usage_log(ctx, params, opts), to: Foresight.TestSupport.NoopBackend
 
     defdelegate memories_timeseries(ctx, bank_id, period, time_field, opts),
       to: Foresight.TestSupport.NoopBackend

@@ -403,6 +403,20 @@ defmodule Foresight do
     backend().list_audit_logs(ctx, params, opts)
   end
 
+  @doc """
+  Lists the bank's durable usage log: one row per chargeable call (LLM call or
+  remote embedding) made for the bank, newest first.
+
+  Filters: `"operation"`, `"origin"`, `"job"`, `"start_date"`, `"end_date"`
+  (on `occurred_at`), `"limit"`, `"offset"`. The result carries the page under
+  `"items"` and, under `"totals"`, token sums over the successful calls, the
+  call count and the failed-call count for the whole filtered set.
+  """
+  @spec list_usage_log(Context.t(), map(), keyword()) :: Backend.result()
+  def list_usage_log(%Context{} = ctx, params \\ %{}, opts \\ []) when is_map(params) do
+    backend().list_usage_log(ctx, params, opts)
+  end
+
   @spec audit_log_stats(Context.t(), map(), keyword()) :: Backend.result()
   def audit_log_stats(%Context{} = ctx, params \\ %{}, opts \\ []) when is_map(params) do
     backend().audit_log_stats(ctx, params, opts)

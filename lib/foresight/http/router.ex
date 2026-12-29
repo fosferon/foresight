@@ -273,6 +273,10 @@ defmodule Foresight.HTTP.Router do
     ReadHandler.list_audit_logs(conn, bank_id)
   end
 
+  get "/v1/default/banks/:bank_id/usage-log" do
+    ReadHandler.list_usage_log(conn, bank_id)
+  end
+
   get "/v1/default/banks/:bank_id/documents" do
     ReadHandler.list_documents(conn, bank_id)
   end

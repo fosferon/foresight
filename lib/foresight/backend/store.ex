@@ -235,6 +235,10 @@ defmodule Foresight.Backend.Store do
     do: storage().audit_log_stats(ctx, params, merge_opts(opts))
 
   @impl true
+  def list_usage_log(%Context{} = ctx, params, opts),
+    do: storage().list_usage_log(ctx, params, merge_opts(opts))
+
+  @impl true
   def update_document(%Context{} = ctx, bank_id, document_id, attrs, opts),
     do: storage().update_document(ctx, bank_id, document_id, attrs, merge_opts(opts))
 

@@ -46,6 +46,21 @@ defmodule Foresight.Usage do
   meters from the event must not also add the `"usage"` of replies, or it counts
   `"request"` calls twice. The scope fields are `nil` when a call runs outside
   any scoped operation.
+
+  ## The usage log
+
+  Foresight also keeps every charged call itself, whatever host runs it: when
+  the repo is enabled, `charge/1` hands each entry and its scope to
+  `Foresight.Usage.Log`, which writes one `usage_log` row per call, outside the
+  caller's transaction. Rows live where the bank lives, the same rule as
+  `audit_log`: in a Mode C tenant's schema for that tenant's banks, in the
+  default schema otherwise (including calls made outside any scoped operation).
+  `Foresight.list_usage_log/3` reads them back with totals.
+
+  The log is a record, not a second meter: it holds the same calls the event
+  reports, `"request"` and `"background"` alike. A host that meters from the
+  event keeps the rule above, and must not also add the log's rows, or every
+  call is counted twice.
   """
 
   @key :foresight_usage_ledger
@@ -85,12 +100,16 @@ defmodule Foresight.Usage do
 
   @doc """
   Account for one chargeable call made in this process: emit the telemetry event
-  with the current scope, and record the entry into the open ledger, if any.
+  with the current scope, hand the entry to the durable usage log
+  (`Foresight.Usage.Log`) when its writer runs, and record the entry into the open
+  ledger, if any.
   """
   @spec charge(map()) :: :ok
   def charge(entry) when is_map(entry) do
     entry = normalize(entry)
-    emit(entry)
+    scope = Process.get(@scope_key) || %{}
+    emit(entry, scope)
+    Foresight.Usage.Log.log(entry, scope)
     record(entry)
   end
 
@@ -177,14 +196,23 @@ defmodule Foresight.Usage do
     end
   end
 
-  @doc "Scope attributes for an operation on `ctx`."
+  @doc """
+  Scope attributes for an operation on `ctx`.
+
+  Besides the fields the telemetry event reports, the scope carries the ctx's
+  `"prefix"` and `"role_name"`, so the usage log can write the call's row into the
+  bank's own schema under the bank's tenancy scope. They are not added to the
+  event's metadata.
+  """
   @spec ctx_scope(map(), String.t()) :: map()
   def ctx_scope(ctx, operation) do
     %{
       "operation" => operation,
       "bank" => Map.get(ctx, :bank),
       "tenant_id" => Map.get(ctx, :tenant_id),
-      "mode" => stringify(Map.get(ctx, :mode))
+      "mode" => stringify(Map.get(ctx, :mode)),
+      "prefix" => Map.get(ctx, :prefix),
+      "role_name" => Map.get(ctx, :role_name)
     }
   end
 
@@ -218,9 +246,7 @@ defmodule Foresight.Usage do
     {result, drain()}
   end
 
-  defp emit(entry) do
-    scope = Process.get(@scope_key) || %{}
-
+  defp emit(entry, scope) do
     :telemetry.execute(
       @event,
       %{

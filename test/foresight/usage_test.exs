@@ -108,6 +108,49 @@ defmodule Foresight.UsageTest do
              Usage.llm_error_entry(:ollama, :consolidate)
   end
 
+  # --- the durable usage log ---
+
+  test "with no usage-log writer running, charging is unchanged", %{tag: tag} do
+    refute Process.whereis(Foresight.Usage.Log)
+
+    ctx = %Foresight.Context{
+      tenant_id: "tenant-c",
+      mode: :mode_c,
+      bank: "bank-c",
+      prefix: "tenant_c_schema",
+      role_name: "tenant_c_role"
+    }
+
+    Usage.start()
+    assert :ok = Usage.operation(ctx, "retain", fn -> Usage.charge(entry(tag, 1)) end)
+    assert [%{"request_id" => _}] = Usage.drain()
+
+    assert_receive {:usage_call, _, metadata}
+    assert metadata.bank == "bank-c"
+    # The scope carries prefix and role for the log's writer; the event does not.
+    refute Map.has_key?(metadata, :prefix)
+    refute Map.has_key?(metadata, :role_name)
+
+    {dead, ref} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^ref, :process, ^dead, _}
+
+    assert :ok = Foresight.Usage.Log.log(entry(tag, 2), %{}, :no_such_usage_log)
+    assert :ok = Foresight.Usage.Log.log(entry(tag, 3), nil, dead)
+  end
+
+  test "ctx_scope carries the ctx's prefix and role name" do
+    ctx = %Foresight.Context{
+      tenant_id: "t",
+      mode: :mode_c,
+      bank: "b",
+      prefix: "p",
+      role_name: "r"
+    }
+
+    assert %{"mode" => "mode_c", "prefix" => "p", "role_name" => "r"} =
+             Usage.ctx_scope(ctx, "recall")
+  end
+
   # --- background usage and the usage event ---
 
   test "charge emits the event even with no ledger open, and records nothing", %{tag: tag} do

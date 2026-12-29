@@ -61,6 +61,7 @@ defmodule Foresight.HTTP.FilesRetainContractTest do
     defdelegate get_document(ctx, document_id, opts), to: Foresight.TestSupport.RouterBackend
     defdelegate list_audit_logs(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
     defdelegate audit_log_stats(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
+    defdelegate list_usage_log(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
 
     defdelegate memories_timeseries(ctx, bank_id, period, time_field, opts),
       to: Foresight.TestSupport.RouterBackend

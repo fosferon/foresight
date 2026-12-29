@@ -2338,6 +2338,9 @@ defmodule Foresight.TestSupport.FakeStorage do
   end
 
   @impl true
+  def list_usage_log(_ctx, _params, _opts), do: Foresight.not_implemented("list_usage_log")
+
+  @impl true
   def audit_log_stats(ctx, params, _opts) do
     period = Map.get(params, "period", "7d")
     action = params["action"]

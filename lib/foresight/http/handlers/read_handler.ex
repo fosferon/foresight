@@ -191,6 +191,20 @@ defmodule Foresight.HTTP.Handlers.ReadHandler do
     end)
   end
 
+  @spec list_usage_log(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  def list_usage_log(conn, bank_id) do
+    with_authenticated(conn, fn conn ->
+      with {:ok, params} <- parse_usage_log_list_params(fetch_query_params(conn).query_params),
+           {:ok, ctx} <- RequestContext.resolve(conn, bank_id),
+           {:ok, result} <- Foresight.list_usage_log(ctx, params) do
+        json(conn, 200, result)
+      else
+        {:error, %Error{} = error} ->
+          ErrorTranslator.send_error(conn, error)
+      end
+    end)
+  end
+
   @spec audit_log_stats(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
   def audit_log_stats(conn, bank_id) do
     with_authenticated(conn, fn conn ->
@@ -316,6 +330,10 @@ defmodule Foresight.HTTP.Handlers.ReadHandler do
       {:ok, params |> Map.put_new("limit", 50) |> Map.put_new("offset", 0)}
     end
   end
+
+  # Same paging and date bounds as the audit-log listing; operation, origin and
+  # job pass through as plain string filters.
+  defp parse_usage_log_list_params(params), do: parse_audit_log_list_params(params)
 
   defp parse_audit_log_stats_params(params) do
     with {:ok, params} <- parse_listing_params(params),

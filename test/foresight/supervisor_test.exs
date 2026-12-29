@@ -222,6 +222,52 @@ defmodule Foresight.SupervisorTest do
            end)
   end
 
+  test "starts the usage-log writer after the repo, and only when the repo is enabled" do
+    repo_name = Module.concat(__MODULE__, UsageRepo)
+    usage_log_name = Module.concat(__MODULE__, UsageLog)
+
+    base = [
+      runtime_names: %{repo: repo_name, usage_log: usage_log_name},
+      oban: [enabled: false],
+      http: [enabled: false],
+      ml: [enabled: false],
+      file_ingestion: [enabled: false]
+    ]
+
+    {:ok, disabled} =
+      Foresight.Supervisor.start_link(
+        [name: Module.concat(__MODULE__, UsageLogDisabled), repo: [enabled: false]] ++ base
+      )
+
+    refute Process.whereis(usage_log_name)
+    Supervisor.stop(disabled)
+
+    enabled_opts =
+      [
+        name: Module.concat(__MODULE__, UsageLogEnabled),
+        repo: [
+          enabled: true,
+          module: Foresight.Repo,
+          start_opts: [url: "ecto://postgres@127.0.0.1:1/none", pool_size: 1]
+        ]
+      ] ++ base
+
+    # Children start in list order and stop in reverse: the writer must come after
+    # the repo so its last flush on shutdown still has a repo to write to.
+    {:ok, {_flags, specs}} = Foresight.Supervisor.init(enabled_opts)
+    ids = Enum.map(specs, & &1.id)
+
+    assert Enum.find_index(ids, &(&1 == {:repo, repo_name})) <
+             Enum.find_index(ids, &(&1 == {:usage_log, usage_log_name}))
+
+    # The repo starts without a reachable database; its pool just keeps retrying.
+    ExUnit.CaptureLog.capture_log(fn ->
+      {:ok, enabled} = Foresight.Supervisor.start_link(enabled_opts)
+      assert Process.whereis(usage_log_name)
+      Supervisor.stop(enabled)
+    end)
+  end
+
   test "starts the configured posture monitor under the configured runtime name" do
     posture_name = Module.concat(__MODULE__, CustomPostureMonitor)
     tenant_key_cache = Module.concat(__MODULE__, TenantKeyCache)

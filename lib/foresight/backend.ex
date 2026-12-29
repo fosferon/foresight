@@ -64,6 +64,7 @@ defmodule Foresight.Backend do
   @callback list_document_chunks(Context.t(), String.t(), map(), keyword()) :: result()
   @callback list_audit_logs(Context.t(), map(), keyword()) :: result()
   @callback audit_log_stats(Context.t(), map(), keyword()) :: result()
+  @callback list_usage_log(Context.t(), map(), keyword()) :: result()
   @callback update_document(Context.t(), String.t(), String.t(), map(), keyword()) :: result()
   @callback delete_document(Context.t(), String.t(), String.t(), keyword()) :: result()
   @callback reprocess_document(Context.t(), String.t(), String.t(), keyword()) :: result()

@@ -546,6 +546,39 @@ defmodule Foresight.TestSupport.RouterBackend do
   end
 
   @impl true
+  def list_usage_log(_ctx, params, _opts) do
+    {:ok,
+     %{
+       "bank_id" => "fosferon",
+       "total" => 1,
+       "limit" => Map.get(params, "limit", 50),
+       "offset" => Map.get(params, "offset", 0),
+       "items" => [
+         %{
+           "id" => "usage-1",
+           "occurred_at" => "2026-06-01T10:00:00Z",
+           "bank_id" => "fosferon",
+           "operation" => Map.get(params, "operation", "retain"),
+           "origin" => Map.get(params, "origin", "request"),
+           "job" => Map.get(params, "job"),
+           "kind" => "llm",
+           "input_tokens" => 10,
+           "output_tokens" => 2,
+           "total_tokens" => 12,
+           "status" => "ok"
+         }
+       ],
+       "totals" => %{
+         "input_tokens" => 10,
+         "output_tokens" => 2,
+         "total_tokens" => 12,
+         "calls" => 1,
+         "failed_calls" => 0
+       }
+     }}
+  end
+
+  @impl true
   def audit_log_stats(_ctx, params, _opts) do
     {:ok,
      %{
@@ -1117,6 +1150,9 @@ defmodule Foresight.TestSupport.RecordedContractBackend do
   def audit_log_stats(ctx, params, opts), do: RouterBackend.audit_log_stats(ctx, params, opts)
 
   @impl true
+  def list_usage_log(ctx, params, opts), do: RouterBackend.list_usage_log(ctx, params, opts)
+
+  @impl true
   def update_document(_ctx, _bank_id, _document_id, _attrs, _opts),
     do: {:ok, recorded_fixture!("document_patch.json")}
 
@@ -1375,6 +1411,10 @@ defmodule Foresight.TestSupport.RouterErrorBackend do
     do: {:error, Error.new(:invalid_request, %{message: "audit log stats failed"})}
 
   @impl true
+  def list_usage_log(_ctx, _params, _opts),
+    do: {:error, Error.new(:invalid_request, %{message: "list usage log failed"})}
+
+  @impl true
   def update_document(_ctx, _bank_id, _document_id, _attrs, _opts),
     do: {:error, Error.new(:invalid_request, %{message: "update document failed"})}
 
@@ -1534,6 +1574,7 @@ defmodule Foresight.TestSupport.RouterLlmErrorBackend do
   defdelegate list_document_chunks(ctx, document_id, params, opts), to: RouterBackend
   defdelegate list_audit_logs(ctx, params, opts), to: RouterBackend
   defdelegate audit_log_stats(ctx, params, opts), to: RouterBackend
+  defdelegate list_usage_log(ctx, params, opts), to: RouterBackend
   defdelegate update_document(ctx, bank_id, document_id, attrs, opts), to: RouterBackend
   defdelegate delete_document(ctx, bank_id, document_id, opts), to: RouterBackend
   defdelegate reprocess_document(ctx, bank_id, document_id, opts), to: RouterBackend
@@ -1963,6 +2004,25 @@ defmodule Foresight.TestSupport.RouterContextBackend do
              "metadata" => %{"prefix" => ctx.prefix}
            }
          ]
+       }}
+
+  def list_usage_log(ctx, params, _opts),
+    do:
+      {:ok,
+       %{
+         "bank_id" => ctx.bank,
+         "total" => 0,
+         "limit" => Map.get(params, "limit", 50),
+         "offset" => Map.get(params, "offset", 0),
+         "items" => [],
+         "totals" => %{
+           "input_tokens" => 0,
+           "output_tokens" => 0,
+           "total_tokens" => 0,
+           "calls" => 0,
+           "failed_calls" => 0
+         },
+         "prefix" => ctx.prefix
        }}
 
   def audit_log_stats(ctx, params, _opts),

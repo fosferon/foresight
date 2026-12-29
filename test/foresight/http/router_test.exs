@@ -69,6 +69,7 @@ defmodule Foresight.HTTP.RouterTest do
 
     defdelegate list_audit_logs(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
     defdelegate audit_log_stats(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
+    defdelegate list_usage_log(ctx, params, opts), to: Foresight.TestSupport.RouterBackend
 
     defdelegate update_document(ctx, bank_id, document_id, attrs, opts),
       to: Foresight.TestSupport.RouterBackend
@@ -5226,6 +5227,54 @@ defmodule Foresight.HTTP.RouterTest do
                }
              ]
            }
+  end
+
+  test "GET /v1/default/banks/:bank_id/usage-log passes filters and returns items with totals" do
+    Application.put_env(:foresight, :backend, Foresight.TestSupport.RouterBackend)
+
+    conn =
+      conn(
+        :get,
+        "/v1/default/banks/fosferon/usage-log?operation=consolidate&origin=background&job=consolidate&limit=5&offset=1"
+      )
+      |> Foresight.HTTP.Router.call(Foresight.HTTP.Router.init(config: usage_log_router_config()))
+
+    assert conn.status == 200
+    body = Jason.decode!(conn.resp_body)
+
+    assert %{"limit" => 5, "offset" => 1, "total" => 1} = body
+
+    assert [%{"operation" => "consolidate", "origin" => "background", "job" => "consolidate"}] =
+             body["items"]
+
+    assert body["totals"] == %{
+             "input_tokens" => 10,
+             "output_tokens" => 2,
+             "total_tokens" => 12,
+             "calls" => 1,
+             "failed_calls" => 0
+           }
+  end
+
+  test "GET /v1/default/banks/:bank_id/usage-log rejects an out-of-range limit" do
+    Application.put_env(:foresight, :backend, Foresight.TestSupport.RouterBackend)
+
+    conn =
+      conn(:get, "/v1/default/banks/fosferon/usage-log?limit=501")
+      |> Foresight.HTTP.Router.call(Foresight.HTTP.Router.init(config: usage_log_router_config()))
+
+    assert conn.status == 400
+  end
+
+  defp usage_log_router_config do
+    %{
+      auth: %{api_key: nil},
+      http: %{enabled: true},
+      health: %{checker: Foresight.Health},
+      ml: %{enabled: false},
+      oban: %{enabled: false},
+      repo: %{enabled: false}
+    }
   end
 
   test "GET /v1/default/banks/:bank_id/audit-logs/stats returns audit log stats" do

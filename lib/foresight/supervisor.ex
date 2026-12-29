@@ -35,6 +35,7 @@ defmodule Foresight.Supervisor do
       |> maybe_add_file_ingestion(config, runtime_names)
       |> maybe_add_python_ml_worker(config, runtime_names)
       |> maybe_add_ml(config, runtime_names)
+      |> maybe_add_usage_log(config, runtime_names)
 
     Supervisor.init(children, strategy: :one_for_one)
   end
@@ -48,6 +49,22 @@ defmodule Foresight.Supervisor do
   end
 
   defp maybe_add_repo(children, _config, _runtime_names), do: children
+
+  # Appended last: the usage-log writer starts after the repo and, since a
+  # supervisor stops its children in reverse order, stops first, so its final
+  # flush on shutdown still has a repo to write to.
+  defp maybe_add_usage_log(
+         children,
+         %{repo: %{enabled: true} = repo_config},
+         runtime_names
+       ) do
+    repo_module = Map.get(repo_config, :module, Foresight.Repo)
+    name = Map.get(runtime_names, :usage_log, Foresight.Usage.Log)
+
+    children ++ [Foresight.Usage.Log.child_spec(name: name, repo: repo_module)]
+  end
+
+  defp maybe_add_usage_log(children, _config, _runtime_names), do: children
 
   defp maybe_add_public_repo(
          children,
