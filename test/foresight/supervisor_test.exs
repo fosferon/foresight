@@ -268,6 +268,46 @@ defmodule Foresight.SupervisorTest do
     end)
   end
 
+  test "starts Oban last, after the repos and the usage-log writer, so it stops first" do
+    repo_name = Module.concat(__MODULE__, OrderRepo)
+    public_repo_name = Module.concat(__MODULE__, OrderPublicRepo)
+    usage_log_name = Module.concat(__MODULE__, OrderUsageLog)
+
+    opts = [
+      name: Module.concat(__MODULE__, OrderSupervisor),
+      runtime_names: %{
+        repo: repo_name,
+        public_repo: public_repo_name,
+        usage_log: usage_log_name
+      },
+      repo: [
+        enabled: true,
+        module: Foresight.Repo,
+        start_opts: [url: "ecto://postgres@127.0.0.1:1/none", pool_size: 1],
+        public: [
+          enabled: true,
+          module: Foresight.PublicRepo,
+          start_opts: [url: "ecto://postgres@127.0.0.1:1/none", pool_size: 1]
+        ]
+      ],
+      oban: [enabled: true],
+      http: [enabled: false],
+      ml: [enabled: false],
+      file_ingestion: [enabled: false]
+    ]
+
+    # A supervisor stops its children in reverse start order. Oban stopping first
+    # lets jobs in its shutdown grace period still reach the repo and charge usage.
+    {:ok, {_flags, specs}} = Foresight.Supervisor.init(opts)
+    ids = Enum.map(specs, & &1.id)
+
+    # Oban's child spec takes its id from the Oban module.
+    assert List.last(ids) == Foresight.Oban
+    assert Enum.find_index(ids, &(&1 == {:repo, repo_name})) < length(ids) - 1
+    assert Enum.find_index(ids, &(&1 == {:public_repo, public_repo_name})) < length(ids) - 1
+    assert Enum.find_index(ids, &(&1 == {:usage_log, usage_log_name})) < length(ids) - 1
+  end
+
   test "starts the configured posture monitor under the configured runtime name" do
     posture_name = Module.concat(__MODULE__, CustomPostureMonitor)
     tenant_key_cache = Module.concat(__MODULE__, TenantKeyCache)

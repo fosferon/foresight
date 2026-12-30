@@ -88,6 +88,10 @@ defmodule Foresight.Profiles.FullMLAuthority do
     # for a process that only needs synchronous calls (an eval or benchmark run).
     # Oban's tables ship in Foresight's migrations, which the authority runs at boot.
     oban_enabled? = Map.get(env, "FORESIGHT_OBAN", "1") == "1"
+    # Requests and Oban jobs share this pool. A job checks out a connection per
+    # query rather than holding one for its run, so 10 serves a single authority;
+    # raise it if pool queueing shows up under heavy async load.
+    repo_pool_size = env_integer(env, "FORESIGHT_REPO_POOL_SIZE", 10)
     docling_python = Map.get(env, "FORESIGHT_DOCLING_PYTHON")
     docling_python_path = Map.get(env, "FORESIGHT_DOCLING_PYTHON_PATH")
 
@@ -106,7 +110,7 @@ defmodule Foresight.Profiles.FullMLAuthority do
         module: Foresight.Repo,
         start_opts: [
           url: database_url,
-          pool_size: 10
+          pool_size: repo_pool_size
         ],
         public: [
           enabled: true,

@@ -54,7 +54,9 @@ defmodule Foresight.Integration.RecallQualityEvalTest do
         "FORESIGHT_DATABASE_URL" => harness.url,
         "FORESIGHT_LOCAL_ML_BACKEND" => "sentence_transformers",
         "FORESIGHT_ML_PYTHON" => sentence_transformers_python(),
-        "FORESIGHT_PRELOAD_LOCAL_MODELS" => "1"
+        "FORESIGHT_PRELOAD_LOCAL_MODELS" => "1",
+        # Recall quality needs synchronous calls only, like the eval scripts.
+        "FORESIGHT_OBAN" => "0"
       }
 
       profile = FullMLAuthority.build(env)

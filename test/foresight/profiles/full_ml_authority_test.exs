@@ -56,6 +56,19 @@ defmodule Foresight.Profiles.FullMLAuthorityTest do
     refute profile.resolved_config.oban.enabled
   end
 
+  test "build/1 sizes the repo pool from FORESIGHT_REPO_POOL_SIZE, 10 by default" do
+    default = Foresight.Profiles.FullMLAuthority.build(%{"FORESIGHT_FILE_INGESTION" => "0"})
+    assert Keyword.fetch!(default.repo_start_opts, :pool_size) == 10
+
+    sized =
+      Foresight.Profiles.FullMLAuthority.build(%{
+        "FORESIGHT_FILE_INGESTION" => "0",
+        "FORESIGHT_REPO_POOL_SIZE" => "24"
+      })
+
+    assert Keyword.fetch!(sized.repo_start_opts, :pool_size) == 24
+  end
+
   test "build/1 infers the ollama provider from a local ollama base url" do
     profile =
       Foresight.Profiles.FullMLAuthority.build(%{

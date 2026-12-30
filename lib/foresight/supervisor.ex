@@ -29,13 +29,13 @@ defmodule Foresight.Supervisor do
       |> maybe_add_public_repo(config, runtime_names)
       |> maybe_add_tenancy(config, runtime_names)
       |> maybe_add_posture_monitor(config, runtime_names)
-      |> maybe_add_oban(config, runtime_names)
       |> maybe_add_mcp(config, runtime_names)
       |> maybe_add_http(config, runtime_names)
       |> maybe_add_file_ingestion(config, runtime_names)
       |> maybe_add_python_ml_worker(config, runtime_names)
       |> maybe_add_ml(config, runtime_names)
       |> maybe_add_usage_log(config, runtime_names)
+      |> maybe_add_oban(config, runtime_names)
 
     Supervisor.init(children, strategy: :one_for_one)
   end
@@ -192,6 +192,10 @@ defmodule Foresight.Supervisor do
 
   defp maybe_add_posture_monitor(children, _config, _runtime_names), do: children
 
+  # Appended after the repos and the usage-log writer: Oban starts last and,
+  # since a supervisor stops its children in reverse order, stops first. Jobs
+  # still running in its shutdown grace period keep a repo to write to and a
+  # usage-log writer to charge to.
   defp maybe_add_oban(
          children,
          %{oban: %{enabled: true} = oban_config, repo: repo_config},
@@ -204,7 +208,7 @@ defmodule Foresight.Supervisor do
     child_spec =
       oban_module.child_spec(oban_options(oban_config, repo_module, name))
 
-    [child_spec | children]
+    children ++ [child_spec]
   end
 
   defp maybe_add_oban(children, _config, _runtime_names), do: children
