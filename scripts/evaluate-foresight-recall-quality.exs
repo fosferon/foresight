@@ -9,7 +9,7 @@ defmodule Foresight.RecallQualityEvalScript do
 
   def run do
     Logger.configure(level: :info)
-    profile = FullMLAuthority.build()
+    profile = FullMLAuthority.build(Map.put_new(System.get_env(), "FORESIGHT_OBAN", "0"))
 
     ensure_database(profile.database_url)
     configure_application(profile)

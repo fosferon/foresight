@@ -16,7 +16,7 @@ defmodule Foresight.CompareReflectQualityWithHindsightScript do
 
     Logger.configure(level: :info)
 
-    foresight_profile = FullMLAuthority.build(full_ml_env())
+    foresight_profile = FullMLAuthority.build(Map.put_new(full_ml_env(), "FORESIGHT_OBAN", "0"))
     hindsight_client = hindsight_client()
     bank_id = compare_bank_id()
 

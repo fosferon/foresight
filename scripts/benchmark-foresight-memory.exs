@@ -4,7 +4,7 @@ defmodule Foresight.BenchmarkMemoryScript do
   alias Foresight.Profiles.FullMLAuthority
 
   def run do
-    profile = FullMLAuthority.build()
+    profile = FullMLAuthority.build(Map.put_new(System.get_env(), "FORESIGHT_OBAN", "0"))
 
     ensure_database(profile.database_url)
     configure_application(profile)

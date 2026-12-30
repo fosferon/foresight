@@ -81,6 +81,13 @@ defmodule Foresight.Profiles.FullMLAuthority do
     # requires a Python interpreter with docling (FORESIGHT_DOCLING_PYTHON), failing
     # fast with guidance otherwise.
     file_ingestion_enabled? = Map.get(env, "FORESIGHT_FILE_INGESTION", "1") == "1"
+
+    # The authority runs its background jobs (async retains, consolidation,
+    # mental-model refresh, webhook delivery, bank migration) on its own Oban
+    # instance; without it every async request answers 503. Set FORESIGHT_OBAN=0
+    # for a process that only needs synchronous calls (an eval or benchmark run).
+    # Oban's tables ship in Foresight's migrations, which the authority runs at boot.
+    oban_enabled? = Map.get(env, "FORESIGHT_OBAN", "1") == "1"
     docling_python = Map.get(env, "FORESIGHT_DOCLING_PYTHON")
     docling_python_path = Map.get(env, "FORESIGHT_DOCLING_PYTHON_PATH")
 
@@ -119,7 +126,14 @@ defmodule Foresight.Profiles.FullMLAuthority do
         ]
       ],
       oban: [
-        enabled: false
+        enabled: oban_enabled?,
+        # A long-running authority: elect a leader through the database, prune
+        # finished jobs after a week, and rescue jobs a restart left executing.
+        peer: Oban.Peers.Database,
+        plugins: [
+          {Oban.Plugins.Pruner, [max_age: 7 * 24 * 60 * 60]},
+          {Oban.Plugins.Lifeline, []}
+        ]
       ],
       ml:
         ml_opts(

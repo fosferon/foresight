@@ -334,6 +334,70 @@ defmodule Foresight.SupervisorTest do
     assert FakePostureMonitor.status(posture_name).status == :healthy
   end
 
+  test "the full-ML authority profile boots Oban with a leader, pruning and orphan rescue" do
+    harness = PostgresHarness.start!()
+    repo_config = Application.get_env(:foresight, Foresight.Repo, [])
+
+    Application.put_env(
+      :foresight,
+      Foresight.Repo,
+      Keyword.merge(repo_config, url: harness.url, pool_size: 5)
+    )
+
+    on_exit(fn ->
+      Application.put_env(:foresight, Foresight.Repo, repo_config)
+      PostgresHarness.stop!(harness)
+    end)
+
+    start_supervised!(Foresight.Repo)
+
+    migrations_path = Path.expand("../../priv/repo/migrations", __DIR__)
+
+    {:ok, _migrated, _apps} =
+      Migrator.with_repo(Foresight.Repo, fn repo ->
+        Migrator.run(repo, migrations_path, :up, all: true)
+      end)
+
+    profile = Foresight.Profiles.FullMLAuthority.build(%{"FORESIGHT_FILE_INGESTION" => "0"})
+
+    {:ok, supervisor} =
+      Foresight.Supervisor.start_link(
+        name: Module.concat(__MODULE__, AuthorityObanSupervisor),
+        repo: [enabled: false, module: Foresight.Repo],
+        oban: Keyword.fetch!(profile.opts, :oban),
+        http: [enabled: false],
+        ml: [enabled: false],
+        file_ingestion: [enabled: false]
+      )
+
+    on_exit(fn ->
+      if Process.alive?(supervisor) do
+        try do
+          Supervisor.stop(supervisor)
+        catch
+          :exit, _reason -> :ok
+        end
+      end
+    end)
+
+    config = Oban.config(Foresight.Oban)
+
+    assert {Oban.Peers.Database, _opts} = config.peer
+    # Oban maps the plugin modules onto its built-ins (Oban.Pruner, Oban.Lifeline).
+    plugins = Enum.map(config.plugins, fn {plugin, _opts} -> inspect(plugin) end)
+    assert Enum.any?(plugins, &String.ends_with?(&1, "Pruner"))
+    assert Enum.any?(plugins, &String.ends_with?(&1, "Lifeline"))
+    assert :foresight_retain in Keyword.keys(config.queues)
+
+    ctx = %Foresight.Context{tenant_id: "default", mode: :mode_a, bank: "authority-bank"}
+
+    assert {:ok, %{"operation_id" => _}} =
+             Foresight.AsyncQueues.Oban.enqueue_retain(ctx, %{"items" => []}, [])
+
+    # Stop Oban while this test's repo is still up.
+    :ok = Supervisor.stop(supervisor)
+  end
+
   test "boots Oban with every declared queue when the async subsystem is enabled" do
     harness = PostgresHarness.start!()
     repo_config = Application.get_env(:foresight, Foresight.Repo, [])

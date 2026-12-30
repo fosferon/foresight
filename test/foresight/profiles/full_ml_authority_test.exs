@@ -35,6 +35,27 @@ defmodule Foresight.Profiles.FullMLAuthorityTest do
     assert get_in(profile.opts, [:file_ingestion, :enabled]) == false
   end
 
+  test "build/1 starts the authority's Oban instance, so async requests can be enqueued" do
+    profile = Foresight.Profiles.FullMLAuthority.build(%{"FORESIGHT_FILE_INGESTION" => "0"})
+    oban = profile.resolved_config.oban
+
+    assert oban.enabled
+    assert oban.name == Foresight.Oban
+    assert oban.queues[:foresight_retain] > 0
+    assert oban.queues[:foresight_consolidate] > 0
+    assert oban.queues[:foresight_refresh_mental_model] > 0
+  end
+
+  test "build/1 leaves Oban off when FORESIGHT_OBAN=0" do
+    profile =
+      Foresight.Profiles.FullMLAuthority.build(%{
+        "FORESIGHT_FILE_INGESTION" => "0",
+        "FORESIGHT_OBAN" => "0"
+      })
+
+    refute profile.resolved_config.oban.enabled
+  end
+
   test "build/1 infers the ollama provider from a local ollama base url" do
     profile =
       Foresight.Profiles.FullMLAuthority.build(%{

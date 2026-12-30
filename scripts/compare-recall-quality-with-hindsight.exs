@@ -14,7 +14,7 @@ defmodule Foresight.CompareRecallQualityWithHindsightScript do
 
     Logger.configure(level: :info)
 
-    foresight_profile = FullMLAuthority.build()
+    foresight_profile = FullMLAuthority.build(Map.put_new(System.get_env(), "FORESIGHT_OBAN", "0"))
     hindsight_client = hindsight_client()
     bank_id = compare_bank_id()
 

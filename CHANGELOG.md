@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] — Unreleased
+
+### Fixed
+
+- An authority started from the full-ML authority profile now runs its own Oban
+  instance. It ran without one, so every async request (an async retain, a
+  file retain, consolidation, mental-model refresh, webhook delivery, bank
+  migration) answered 503 "failed to enqueue". The instance elects a leader
+  through the database, prunes finished jobs after seven days and rescues jobs
+  a restart left executing. Set `FORESIGHT_OBAN=0` for a process that only needs
+  synchronous calls; the bundled evaluation and benchmark scripts do so by
+  default, so their runs behave as before. A bank with `auto_consolidate` on
+  now gets its consolidation runs after a retain.
+
 ## [0.5.4] — 2026-12-30
 
 One new tenant migration ships, `20261229120000` (run
