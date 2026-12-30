@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.5] — Unreleased
+## [0.5.5] — 2026-12-30
 
 ### Fixed
 
@@ -16,6 +16,14 @@ All notable changes to this project are documented here. This project adheres to
   synchronous calls; the bundled evaluation and benchmark scripts do so by
   default, so their runs behave as before. A bank with `auto_consolidate` on
   now gets its consolidation runs after a retain.
+- `Foresight.Supervisor` starts Oban after the repos and the usage-log writer,
+  so on shutdown Oban stops first: jobs still running in its grace period can
+  reach the database and record their usage.
+
+### Added
+
+- `FORESIGHT_REPO_POOL_SIZE` sets the full-ML authority's repo pool (default
+  10), which requests and background jobs share.
 
 ## [0.5.4] — 2026-12-30
 
