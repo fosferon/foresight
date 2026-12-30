@@ -105,6 +105,22 @@ defmodule Foresight.Usage.LogTest do
     )
   end
 
+  defp attach_dropped do
+    test = self()
+    id = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      id,
+      [:foresight, :usage, :log_dropped],
+      fn _event, measurements, metadata, _ ->
+        send(test, {:log_dropped, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
   defp rows(schema \\ "public") do
     %{columns: columns, rows: rows} =
       SQL.query!(UsageRepo, "SELECT * FROM #{schema}.usage_log ORDER BY occurred_at, id", [])
@@ -222,7 +238,33 @@ defmodule Foresight.Usage.LogTest do
     assert item["request_id"] == "req-6"
   end
 
+  test "a writer that falls behind drops new rows beyond max_queue and reports them" do
+    stop_supervised!({:usage_log, Usage.Log})
+    attach_dropped()
+
+    pid =
+      start_supervised!({Usage.Log, repo: UsageRepo, flush_interval_ms: 60_000, max_queue: 1})
+
+    # A suspended writer stands in for one whose inserts are slow: casts queue up.
+    :ok = :sys.suspend(pid)
+
+    log =
+      capture_log(fn ->
+        Usage.charge(entry(1))
+        Usage.charge(entry(2))
+      end)
+
+    :ok = :sys.resume(pid)
+    :ok = Usage.Log.flush()
+
+    assert log =~ "dropped 1 usage row"
+    assert_received {:log_dropped, %{rows: 1}, %{reason: :overloaded}}
+    assert [%{"request_id" => "req-1"}] = rows()
+  end
+
   test "a batch that cannot be written is logged with its row count and dropped" do
+    attach_dropped()
+
     missing = %Context{
       tenant_id: "ghost",
       mode: :mode_b,
@@ -242,6 +284,7 @@ defmodule Foresight.Usage.LogTest do
 
     assert log =~ "dropped 2 usage row(s)"
     assert log =~ "no_such_schema"
+    assert_received {:log_dropped, %{rows: 2}, %{reason: :insert_failed}}
 
     # The writer survives and keeps writing.
     Usage.charge(entry(9))

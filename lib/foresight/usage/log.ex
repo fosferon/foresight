@@ -18,7 +18,14 @@ defmodule Foresight.Usage.Log do
 
   Rows are buffered and inserted in batches, on a short interval, when a batch
   fills, and on shutdown. A batch that fails to insert is logged with its row
-  count and dropped; the writer carries on.
+  count and dropped; the writer carries on. When inserts fall behind and the
+  writer already has `max_queue` rows waiting (default 10 000), a new row is
+  dropped rather than queued without limit. Rows charged while the writer is not
+  running (before it starts, after it stops) are not written either.
+
+  Every dropped row is reported with the telemetry event
+  `[:foresight, :usage, :log_dropped]`, measurements `%{rows: n}` and metadata
+  `%{reason: :overloaded | :insert_failed}`, so a host can alert on lost rows.
   """
 
   use GenServer
@@ -31,6 +38,7 @@ defmodule Foresight.Usage.Log do
   @default_name __MODULE__
   @default_flush_interval_ms 1_000
   @default_max_batch 500
+  @default_max_queue 10_000
 
   # Entry fields that get a column of their own; the whole entry is kept in `entry`.
   @entry_columns ~w(kind role provider model key_source request_id status)a
@@ -41,9 +49,16 @@ defmodule Foresight.Usage.Log do
   """
   @spec log(map(), map() | nil, GenServer.server() | nil) :: :ok
   def log(entry, scope, name \\ nil) do
-    case whereis(name || writer()) do
-      nil -> :ok
-      pid -> GenServer.cast(pid, {:log, build(entry, scope || %{})})
+    %{name: default_name, max_queue: max_queue} = writer()
+
+    case whereis(name || default_name) do
+      nil ->
+        :ok
+
+      pid ->
+        if overloaded?(pid, max_queue),
+          do: overloaded(),
+          else: GenServer.cast(pid, {:log, build(entry, scope || %{})})
     end
 
     :ok
@@ -55,12 +70,29 @@ defmodule Foresight.Usage.Log do
 
   @doc "Write everything buffered now. For tests and orderly shutdown."
   @spec flush(GenServer.server()) :: :ok
-  def flush(name \\ nil), do: GenServer.call(name || writer(), :flush, 30_000)
+  def flush(name \\ nil), do: GenServer.call(name || writer().name, :flush, 30_000)
 
   # The name the running writer registered under: a host may start it under its
   # own name (`runtime_names[:usage_log]`), and `charge/1` has no way to pass one.
   @writer_key {__MODULE__, :writer}
-  defp writer, do: :persistent_term.get(@writer_key, @default_name)
+  defp writer,
+    do: :persistent_term.get(@writer_key, %{name: @default_name, max_queue: @default_max_queue})
+
+  defp overloaded?(pid, max_queue) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} -> len >= max_queue
+      nil -> false
+    end
+  end
+
+  defp overloaded do
+    Logger.warning("Foresight.Usage.Log is behind on inserts; dropped 1 usage row")
+    report_dropped(1, :overloaded)
+  end
+
+  defp report_dropped(rows, reason) do
+    :telemetry.execute([:foresight, :usage, :log_dropped], %{rows: rows}, %{reason: reason})
+  end
 
   @doc false
   def child_spec(opts) do
@@ -82,10 +114,12 @@ defmodule Foresight.Usage.Log do
     # Trap exits so the supervisor's shutdown runs terminate/2 and the last
     # batch is written.
     Process.flag(:trap_exit, true)
-    :persistent_term.put(@writer_key, Keyword.get(opts, :name, @default_name))
+    name = Keyword.get(opts, :name, @default_name)
+    max_queue = Keyword.get(opts, :max_queue, @default_max_queue)
+    :persistent_term.put(@writer_key, %{name: name, max_queue: max_queue})
 
     state = %{
-      name: Keyword.get(opts, :name, @default_name),
+      name: name,
       repo: Keyword.fetch!(opts, :repo),
       flush_interval_ms: Keyword.get(opts, :flush_interval_ms, @default_flush_interval_ms),
       max_batch: Keyword.get(opts, :max_batch, @default_max_batch),
@@ -118,7 +152,7 @@ defmodule Foresight.Usage.Log do
   def terminate(_reason, state) do
     _ = write(state)
 
-    if :persistent_term.get(@writer_key, nil) == state.name,
+    if match?(%{name: name} when name == state.name, :persistent_term.get(@writer_key, nil)),
       do: :persistent_term.erase(@writer_key)
 
     :ok
@@ -161,7 +195,7 @@ defmodule Foresight.Usage.Log do
         "schema #{inspect(target.prefix || "default")}: #{message}"
     )
 
-    :ok
+    report_dropped(length(rows), :insert_failed)
   end
 
   defp repo_opts(%{prefix: prefix}) when is_binary(prefix) and prefix != "", do: [prefix: prefix]

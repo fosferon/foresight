@@ -202,7 +202,13 @@ from the event must not also add the log's rows, or it counts every call twice.
 
 The writer buffers rows for up to a second before inserting them: a batch that
 cannot be written is logged and dropped, and a node that crashes loses what was
-buffered (an orderly shutdown writes it). When a bank moves to another schema
+buffered (an orderly shutdown writes it). When inserts fall behind and 10 000
+rows are already waiting (the writer's `max_queue` option), new rows are dropped
+instead of queued without limit. Each dropped row is reported with the
+`[:foresight, :usage, :log_dropped]` telemetry event (`%{rows: n}`, reason
+`:overloaded` or `:insert_failed`), so a host can alert on gaps in the log.
+Calls made outside any operation carry no bank, so their rows are kept but no
+bank's listing returns them. When a bank moves to another schema
 (`migrate_bank`), its usage rows stay in the schema where the calls were made,
 as audit-log rows do.
 

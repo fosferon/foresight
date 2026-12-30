@@ -22,7 +22,10 @@ adds the new `list_usage_log/3` callback.
   `Foresight.Supervisor` starts when the repo is enabled; it batches inserts,
   writes outside the caller's transaction (an operation that rolls back still
   logs the tokens it spent), flushes on a short interval and on shutdown, and
-  logs and drops a batch it cannot write. Without the writer (no repo, the Noop
+  logs and drops a batch it cannot write. When inserts fall behind, the writer
+  holds at most `max_queue` waiting rows (10 000 by default) and drops new ones
+  beyond that. Every dropped row is reported with the
+  `[:foresight, :usage, :log_dropped]` telemetry event. Without the writer (no repo, the Noop
   backend) charging is unchanged. A writer started under a host's own name
   (`runtime_names[:usage_log]`) receives the charges too. When a bank migrates
   to another schema, its usage rows stay where the calls were made.
