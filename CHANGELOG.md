@@ -3,11 +3,11 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.4] — Unreleased
+## [0.5.4] — 2026-12-30
 
 One new tenant migration ships, `20261229120000` (run
 `Foresight.Migrations.install/2` and re-provision or reconcile Mode C tenants as
-usual). A host that implements `Foresight.Backend` or `Foresight.Storage` itself
+usual). A host that implements `Foresight.Backend` or the storage behaviour itself
 adds the new `list_usage_log/3` callback.
 
 ### Added
