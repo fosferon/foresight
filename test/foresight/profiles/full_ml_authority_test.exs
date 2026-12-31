@@ -56,6 +56,35 @@ defmodule Foresight.Profiles.FullMLAuthorityTest do
     refute profile.resolved_config.oban.enabled
   end
 
+  test "the authority's preflight asks for :erlport only when file ingestion or a Python model needs it" do
+    # The preflight checks each app with Application.spec/1, and erlport is installed in
+    # this test environment, so booting the supervisor here cannot catch a deployment
+    # without it. Assert on the list the preflight demands instead.
+    # The host installs profile.engine_config into app env; carry it over the same way.
+    required = fn vars ->
+      profile = Foresight.Profiles.FullMLAuthority.build(vars)
+
+      profile.opts
+      |> Foresight.Config.resolve()
+      |> Map.put(:engine, profile.engine_config)
+      |> Foresight.Config.required_optional_apps()
+    end
+
+    # A Bumblebee authority without file ingestion, with Oban on.
+    bumblebee = required.(%{"FORESIGHT_FILE_INGESTION" => "0"})
+    assert :oban in bumblebee
+    assert :bumblebee in bumblebee
+    refute :erlport in bumblebee
+
+    assert :erlport in required.(%{"FORESIGHT_FILE_INGESTION" => "1"})
+
+    assert :erlport in required.(%{
+             "FORESIGHT_FILE_INGESTION" => "0",
+             "FORESIGHT_LOCAL_ML_BACKEND" => "sentence_transformers",
+             "FORESIGHT_ML_PYTHON" => "/usr/bin/python3"
+           })
+  end
+
   test "build/1 sizes the repo pool from FORESIGHT_REPO_POOL_SIZE, 10 by default" do
     default = Foresight.Profiles.FullMLAuthority.build(%{"FORESIGHT_FILE_INGESTION" => "0"})
     assert Keyword.fetch!(default.repo_start_opts, :pool_size) == 10

@@ -247,28 +247,13 @@ defmodule Foresight.Config do
     end)
   end
 
-  defp required_optional_apps(%{
-         http: %{enabled: true},
-         repo: %{enabled: true},
-         oban: %{enabled: true},
-         ml: %{enabled: true}
-       }) do
-    [
-      :bandit,
-      :plug,
-      :ecto_sql,
-      :postgrex,
-      :pgvector,
-      :oban,
-      :erlport,
-      :nx,
-      :bumblebee,
-      :exla,
-      :tokenizers
-    ]
-  end
-
-  defp required_optional_apps(config) do
+  # The optional apps a configuration needs, derived from what it enables. A fixed
+  # "everything on" list used to sit in front of this and demanded :erlport, :exla and
+  # :tokenizers from any deployment with http, repo, Oban and ML all on, whether or not
+  # it ingested files or ran a Python or Bumblebee model.
+  @doc false
+  @spec required_optional_apps(t()) :: [atom()]
+  def required_optional_apps(config) do
     local_ml_modules = local_ml_modules(config)
 
     []
