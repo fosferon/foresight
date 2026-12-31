@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] — 2026-12-31
+
+### Fixed
+
+- The Python ML worker's boot warmup (`preload_models: true`) now loads only
+  the models the engine runs in Python. It loaded both the embedding model and
+  the reranker whenever either one was a sentence-transformers module, so a
+  deployment with a remote or Bumblebee embedder and the sentence-transformers
+  reranker held an embedding model in memory that it never called. A worker
+  started outside the supervisor still warms both, as before.
+
 ## [0.5.6] — 2026-12-31
 
 ### Fixed
