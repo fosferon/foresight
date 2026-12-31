@@ -21,4 +21,19 @@ defmodule Foresight.ML.PythonLocalWorkerTest do
       assert PythonLocalWorker.model_overrides(name: :some_worker, timeout: 5_000) == %{}
     end
   end
+
+  describe "warmup_calls/1" do
+    test "warms only the reranker when the embedder runs elsewhere" do
+      assert [{:rerank, [_query, [_candidate]]}] = PythonLocalWorker.warmup_calls([:reranker])
+    end
+
+    test "warms only the embedder when the reranker runs elsewhere" do
+      assert PythonLocalWorker.warmup_calls([:embedder]) == [{:embedding_dimension, []}]
+    end
+
+    test "warms both, embedder first, when both run in Python" do
+      assert [{:embedding_dimension, []}, {:rerank, _args}] =
+               PythonLocalWorker.warmup_calls([:embedder, :reranker])
+    end
+  end
 end

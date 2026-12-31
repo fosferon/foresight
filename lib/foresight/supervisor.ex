@@ -308,6 +308,10 @@ defmodule Foresight.Supervisor do
         |> Enum.reject(fn {_key, value} -> is_nil(value) end)
         |> Keyword.new()
         |> Keyword.put(:name, name)
+        # Warm up only the models this engine runs in Python. A deployment with a
+        # remote or Bumblebee embedder and the sentence-transformers reranker must
+        # not load an embedding model it never calls.
+        |> Keyword.put(:warm_models, python_ml_kinds(engine_config))
 
       [
         %{
@@ -321,9 +325,12 @@ defmodule Foresight.Supervisor do
     end
   end
 
-  defp local_python_ml_runtime?(engine_config) do
-    python_ml_module?(Map.get(engine_config, :embedder)) or
-      python_ml_module?(Map.get(engine_config, :reranker))
+  defp local_python_ml_runtime?(engine_config), do: python_ml_kinds(engine_config) != []
+
+  defp python_ml_kinds(engine_config) do
+    for kind <- [:embedder, :reranker],
+        python_ml_module?(Map.get(engine_config, kind)),
+        do: kind
   end
 
   defp python_ml_module?(module)

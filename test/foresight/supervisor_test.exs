@@ -176,6 +176,34 @@ defmodule Foresight.SupervisorTest do
       )
 
     assert Process.whereis(worker_name)
+    assert Agent.get(worker_name, & &1)[:warm_models] == [:embedder, :reranker]
+  end
+
+  test "a remote embedder with the sentence-transformers reranker warms only the reranker" do
+    worker_name = Module.concat(__MODULE__, RerankOnlyWorker)
+
+    {:ok, supervisor} =
+      Foresight.Supervisor.start_link(
+        name: Module.concat(__MODULE__, RerankOnlySupervisor),
+        runtime_names: %{python_ml_worker: worker_name},
+        repo: [enabled: false],
+        oban: [enabled: false],
+        http: [enabled: false],
+        file_ingestion: [enabled: false],
+        engine: [
+          embedder: Foresight.Embedders.Remote,
+          reranker: Foresight.Rerankers.SentenceTransformers
+        ],
+        ml: [
+          enabled: false,
+          python_worker_module: FakeWorker,
+          python_worker_name: worker_name,
+          preload_models: true
+        ]
+      )
+
+    assert Agent.get(worker_name, & &1)[:warm_models] == [:reranker]
+    Supervisor.stop(supervisor)
   end
 
   test "starts a dedicated public repo only when configured" do

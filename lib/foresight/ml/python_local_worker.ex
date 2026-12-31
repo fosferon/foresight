@@ -84,7 +84,10 @@ defmodule Foresight.ML.PythonLocalWorker do
             ),
           force_cpu: Keyword.get(opts, :force_cpu, ml_config(:force_cpu, false)),
           trust_remote_code:
-            Keyword.get(opts, :trust_remote_code, ml_config(:trust_remote_code, false))
+            Keyword.get(opts, :trust_remote_code, ml_config(:trust_remote_code, false)),
+          # The supervisor passes the kinds the engine runs in Python. A worker started
+          # directly (e.g. by a mix task) warms both, as before.
+          warm_models: Keyword.get(opts, :warm_models, [:embedder, :reranker])
         }
 
         case maybe_warmup_models(
@@ -161,13 +164,36 @@ defmodule Foresight.ML.PythonLocalWorker do
   defp to_python_term(value) when is_list(value), do: Enum.map(value, &to_python_term/1)
   defp to_python_term(value), do: value
 
+  @doc false
+  # The Python calls that warm up each model kind named in `warm_models`. Each model
+  # loads on its first call, so a kind left out never loads at boot.
+  @spec warmup_calls([:embedder | :reranker]) :: [{atom(), list()}]
+  def warmup_calls(warm_models) do
+    for {kind, call} <- [
+          embedder: {:embedding_dimension, []},
+          reranker: {:rerank, [@warmup_text, [@warmup_text]]}
+        ],
+        kind in warm_models,
+        do: call
+  end
+
   defp maybe_warmup_models(_state, false), do: :ok
 
   defp maybe_warmup_models(state, true) do
-    with {:ok, _dimension} <- invoke_python(:embedding_dimension, [], state),
-         {:ok, _scores} <- invoke_python(:rerank, [@warmup_text, [@warmup_text]], state),
-         {:ok, _token_count} <- Foresight.Budget.count_tokens(@warmup_text) do
-      :ok
+    state.warm_models
+    |> warmup_calls()
+    |> Enum.reduce_while(:ok, fn {action, args}, :ok ->
+      case invoke_python(action, args, state) do
+        {:ok, _result} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      :ok ->
+        with {:ok, _token_count} <- Foresight.Budget.count_tokens(@warmup_text), do: :ok
+
+      error ->
+        error
     end
   end
 
