@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] — 2026-12-31
+
+### Fixed
+
+- An authority started from the full-ML authority profile without `erlport`
+  failed to boot on 0.5.5 ("capability preflight failed: optional dependency
+  :erlport is not available"). The capability preflight held a fixed list for
+  a deployment with HTTP, the repo, Oban and ML all enabled, and demanded
+  `erlport`, `exla` and `tokenizers` whether or not the deployment ingested
+  files or ran a Python model. 0.5.5 turned Oban on in that profile, so the
+  list applied for the first time. The preflight now derives every required
+  optional dependency from what the configuration enables: `erlport` only for
+  file ingestion or a Python embedder or reranker, the Bumblebee stack only for
+  a Bumblebee model.
+
 ## [0.5.5] — 2026-12-30
 
 ### Fixed

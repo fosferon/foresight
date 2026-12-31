@@ -1,7 +1,7 @@
 defmodule Foresight.MixProject do
   use Mix.Project
 
-  @version "0.5.5"
+  @version "0.5.6"
   @source_url "https://github.com/fosferon/foresight"
 
   def project do
